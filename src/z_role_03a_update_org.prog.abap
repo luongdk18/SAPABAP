@@ -1250,11 +1250,13 @@ FORM process_org_update.
           ENDIF.
         ENDLOOP.
 
-      ELSEIF lt_curr_maint IS INITIAL
+      ELSEIF lv_is_master_role = abap_false
+         AND lt_curr_maint IS INITIAL
          AND line_exists( lt_replaced_vals1[ varbl = lv_varbl ] ).
-        " Heal-safe rule (both modes): the variable is unlisted in CSV and empty in AGR_1252, but the
-        " heal just replaced concrete AGR_1251 values (e.g. BUKRS = '1000') with $VARBL. Carry those
-        " concrete values into AGR_1252 so effective access is preserved instead of widening to '*'.
+        " Heal-safe rule (Derived/Standalone only; Master Roles always stay '-1'): the variable is
+        " unlisted in CSV and empty in AGR_1252, but the heal just replaced concrete AGR_1251 values
+        " (e.g. BUKRS = '1000') with $VARBL. Carry those concrete values into AGR_1252 so effective
+        " access is preserved instead of widening to '*'.
         LOOP AT lt_replaced_vals1 INTO DATA(ls_rep_keep1) WHERE varbl = lv_varbl.
           APPEND VALUE pt1252( varbl = lv_varbl low = ls_rep_keep1-low high = ls_rep_keep1-high ) TO lt_var_target.
         ENDLOOP.
@@ -1743,12 +1745,14 @@ FORM process_repair_only.
   ENDLOOP.
 
   LOOP AT gt_roles INTO DATA(ls_role).
-    DATA lv_heal_read_err TYPE string.
+    DATA: lv_heal_read_err TYPE string,
+          lv_kept_heal2    TYPE string.
     CLEAR: ls_res, lt_pt1251, lt_pt1250, lt_pt1252, lt_active_vars,
            lv_agr_chk, lv_parent_chk, lv_auth_ok, lv_auth_msg,
            lv_fix_1251, lv_fix_1250, lv_fix_1252, lv_fixed_flds, lv_fixed_auths,
            lv_heal_det, lv_par_healed, lv_par_err, lv_enq_ok, lv_save_err,
-           lv_gen_subrc, lv_gen_err, lv_chk_color, lv_chk_msg, lv_heal_read_err.
+           lv_gen_subrc, lv_gen_err, lv_chk_color, lv_chk_msg,
+           lv_heal_read_err, lv_kept_heal2.
 
     ls_res-agr_name = ls_role-agr_name.
 
@@ -1949,15 +1953,19 @@ FORM process_repair_only.
       ENDLOOP.
 
       DATA(lv_is_crit2) = xsdbool( lv_avar = '$RFC_SYSID' OR lv_avar = '$RFC_CLIENT' OR lv_avar = '$RFC_USER' ).
-      IF lv_has_maint_row = abap_false
+      IF lv_is_master_role2 = abap_false
+         AND lv_has_maint_row = abap_false
          AND line_exists( lt_replaced_vals2[ varbl = lv_avar ] ).
-        " Heal-safe rule: no maintained AGR_1252 value, but the heal just replaced concrete AGR_1251
-        " values with $VARBL -> carry those concrete values into AGR_1252 instead of '*' / '-1' / space,
-        " so the role's effective access is preserved (S_USER_VAL verified below for replaced values).
+        " Heal-safe rule (Derived/Standalone only; Master Roles always stay '-1'): no maintained
+        " AGR_1252 value, but the heal just replaced concrete AGR_1251 values with $VARBL -> carry
+        " those concrete values into AGR_1252 instead of '*' / space, preserving effective access
+        " (S_USER_VAL verified below for replaced values).
         DELETE lt_pt1252 WHERE varbl = lv_avar.
         LOOP AT lt_replaced_vals2 INTO DATA(ls_rep_keep2) WHERE varbl = lv_avar.
           APPEND VALUE pt1252( varbl = lv_avar low = ls_rep_keep2-low high = ls_rep_keep2-high ) TO lt_pt1252.
         ENDLOOP.
+        lv_kept_heal2 = COND #( WHEN lv_kept_heal2 IS INITIAL THEN |{ lv_avar }|
+                                ELSE |{ lv_kept_heal2 }, { lv_avar }| ).
         lv_fix_1252 = abap_true.
         CONTINUE.
       ENDIF.
@@ -2071,6 +2079,9 @@ FORM process_repair_only.
         IF lv_fix_1252 = abap_true.
           ls_res-message = |{ ls_res-message } Will sync missing/empty AGR_1252 org entries.|.
         ENDIF.
+        IF lv_kept_heal2 IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal2 }] will keep former concrete AGR_1251 values in AGR_1252.|.
+        ENDIF.
       ELSE.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'UP-TO-DATE'.
@@ -2180,6 +2191,9 @@ FORM process_repair_only.
           ELSE.
             ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile regeneration skipped.|.
           ENDIF.
+        ENDIF.
+        IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL AND lv_kept_heal2 IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal2 }] kept former concrete values in AGR_1252.|.
         ENDIF.
       ENDIF.
     ELSE.

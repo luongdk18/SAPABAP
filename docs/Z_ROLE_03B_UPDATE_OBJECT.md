@@ -52,9 +52,9 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
    - **Append Only (`rb_app = 'X'`)**: Keeps existing values and appends only missing values from the CSV.
 3. **Authorization Instance Resolution (multiple instances of one object)**:
    - Optional **5th CSV column `auth`** (`AGR_1251-AUTH`, e.g. `T-XX12345600`) targets exactly that instance. An unknown or inactive instance makes the role `ERROR` with no changes.
-   - Without column 5, all non-org rows of the same object in a role form one group, and the instance is chosen as follows (using the role data as read before any change):
+   - Without column 5, all non-org rows of the same object in a role (with `ACTVT` ranges/wildcards expanded via `TACTZ`) form one group, and all groups are pre-resolved on the unmodified role snapshot before any in-memory update, as follows:
      1. **Zero or one active instance**: applied as before.
-     2. **Already covered**: if one instance already grants every group value (Append: exact value, `'*'`, range or pattern such as `Z*`; Sync: identical value set), nothing changes and the result shows `Already covered: <OBJECT> by <AUTH>`.
+     2. **Already covered**: if one instance already grants every group value (Append: exact value, `'*'`, range or safe pattern coverage; Sync: identical value set), nothing changes and the result shows `Already covered: <OBJECT> by <AUTH>`.
      3. **Best exact match**: otherwise the instance with the most exact value matches across the group's fields is updated. Example: instances A (`ACTVT=03`, `DICBERCLS=*`) and B (`ACTVT=03`, `DICBERCLS=FC31`); CSV rows `S_TABU_DIS-ACTVT,02` and `S_TABU_DIS-DICBERCLS,FC31` select B only.
      4. **Ambiguous**: a tie or no exact match on several instances makes the role `ERROR` with no changes; add column 5.
      5. **Widening guard**: if the auto-selected instance would get a new write activity (`01`, `02`, `06`, `*` or a range) while another field outside the CSV group is `'*'`, the role is `ERROR` until the instance is confirmed in column 5.
