@@ -25,7 +25,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
     ├─► If FIELD does NOT exist in Object ─► SKIP
     │
     └─► If OBJECT & FIELD Exist in Role:
-          ├─► Resolve target instance (AUTH): CSV col 5 / covered / best exact match / ERROR if ambiguous
+          ├─► Combine & consolidate instances (Col 5 surgical override; blank Col 5 preserves SU24 & soft-deletes duplicates)
           ├─► Compare current value via PRGN_1251_READ_FIELD_VALUES
           ├─► Save updated LOW / HIGH & node status via PRGN_1251_SAVE_FIELD_VALUES, PRGN_1250_SAVE_AUTH_DATA & PRGN_UPDATE_DATABASE
           ├─► Set Role Timestamp (PRGN_SET_ACTGROUP_TIMESTAMP)
@@ -50,15 +50,14 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 2. **Two-Way Synchronization vs. Append Mode (`rb_sync` / `rb_app`)**:
    - **Synchronize (`rb_sync = 'X'`, Default)**: Replaces existing values of the target `OBJECT-FIELD` with the exact list from the CSV.
    - **Append Only (`rb_app = 'X'`)**: Keeps existing values and appends only missing values from the CSV.
-3. **Authorization Instance Resolution (multiple instances of one object)**:
-   - Optional **5th CSV column `auth`** (`AGR_1251-AUTH`, e.g. `T-XX12345600`) targets exactly that instance. An unknown or inactive instance makes the role `ERROR` with no changes.
-   - Without column 5, all non-org rows of the same object in a role (with `ACTVT` ranges/wildcards expanded via `TACTZ`) form one group, and all groups are pre-resolved on the unmodified role snapshot before any in-memory update, as follows:
-     1. **Zero or one active instance**: applied as before.
-     2. **Already covered**: if one instance already grants every group value (Append: exact value, `'*'`, range or safe pattern coverage; Sync: identical value set), nothing changes and the result shows `Already covered: <OBJECT> by <AUTH>`.
-     3. **Best exact match**: otherwise the instance with the most exact value matches across the group's fields is updated. Example: instances A (`ACTVT=03`, `DICBERCLS=*`) and B (`ACTVT=03`, `DICBERCLS=FC31`); CSV rows `S_TABU_DIS-ACTVT,02` and `S_TABU_DIS-DICBERCLS,FC31` select B only.
-     4. **Ambiguous**: a tie or no exact match on several instances makes the role `ERROR` with no changes; add column 5.
-     5. **Widening guard**: if the auto-selected instance would get a new write activity (`01`, `02`, `06`, `*` or a range) while another field outside the CSV group is `'*'`, the role is `ERROR` until the instance is confirmed in column 5.
-   - Simulation and real-run messages list every changed instance, e.g. `Instances: S_TABU_DIS/T-XX12345600 ACTVT: 03 -> 02,03`.
+3. **Authorization Instance Consolidation & SU24 Protection (multiple instances of one object)**:
+   - Optional **5th CSV column `auth`** (`AGR_1251-AUTH`, e.g. `T-XX12345600`) updates only that exact instance (surgical mode; unknown or inactive instance aborts the role `ERROR` with no changes).
+   - Without column 5, `ACTVT` ranges/wildcards are expanded via `TACTZ` and CSV values are safely combined with existing role instances as follows:
+     1. **SU24 Concrete Value Protection**: An existing field is treated as concrete SU24 when it is non-open, not single `'*'`, and all active `AGR_1251` rows have `MODIFIED = 'S'`. In **Sync** mode, when at least one non-SU24/open/`*` instance exists, pure concrete SU24 instances are preserved (`SU24 kept: ...`) and updates apply to non-SU24/open instances; pure concrete SU24 instances are only overwritten when *all* active instances of the object are pure concrete SU24 (e.g., restricting `ACTVT 01,02,03 -> 03`).
+     2. **Safe Append Combination**: Multi-field CSV appends (`>= 2` fields) skip if any existing active instance already covers every CSV value, or build a new candidate instance cloning untouched/org fields from the closest existing instance; single-field CSV appends prefer non-SU24 instances and avoid widening open `'*'` display instances when adding elevated/write `ACTVT` values.
+     3. **Lossless Fixed-Point Consolidation**: Repeatedly eliminates redundant subsumed/duplicate instances (Pass 1) and merges instances that share identical value sets on every field except one (Pass 2, keeping `$VARBL` org bindings and `S_TCODE` menu `'S'` vs manual `'U'` nodes separate). Pairs differing in >= 2 fields stay separate (no Cartesian escalation).
+     4. **PFCG Soft-Delete (`DELETED = 'X'`)**: Redundant existing SU24/role instances absorbed during consolidation are marked `DELETED = 'X'` in `AGR_1250`/`AGR_1251` (`Consolidated: ...`) so they never generate into profiles and are not respawned by future `Z_ROLE_01` SU24 merges.
+   - Simulation and real-run messages list updated/new instances, consolidated pairs, preserved SU24 instances, and already-covered skips (`Instances:`, `Consolidated:`, `SU24 kept:`, `Already covered:`).
 4. **Dual-Value Support (Low & High Values)**:
    - Standard 4-column CSV format: `Role,object-field,value-low,value-high` (optional 5th column `auth`, see item 3).
    - Accommodates single values (where `value-high` is empty) and explicit intervals/ranges (`value-low` and `value-high`).

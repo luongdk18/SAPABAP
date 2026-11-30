@@ -18,14 +18,14 @@
 *&   Col 4: Value-High       (e.g., 00000080, optional)
 *&   Col 5: Auth Instance    (optional AGR_1251-AUTH, e.g., T-XX12345600)
 *&
-*& Instance resolution (an object can have several authorization
+*& Instance handling (an object can have several authorization
 *& instances in a role):
 *&   - Col 5 filled  -> update exactly that instance.
-*&   - Col 5 blank   -> rows of the same object are a group. If one
-*&     instance already covers (Append) / equals (Sync) every group
-*&     value, nothing changes. Otherwise the instance with the most
-*&     exact value matches is chosen. A tie or no match on several
-*&     instances is an ERROR for the role (no changes): add Col 5.
+*&   - Col 5 blank   -> combine existing role values & CSV values safely:
+*&     protect concrete SU24 ('S') instances when non-SU24/open ones
+*&     exist, avoid widening open '*' display instances on Append, and
+*&     run lossless consolidation (subsumption + single-field merge)
+*&     soft-deleting redundant instances (DELETED = 'X').
 *&
 *& Author: Antigravity AI (SAP Basis Engineering)
 *& Package: $TMP (Local Object) or Custom Package
@@ -54,8 +54,9 @@ TYPES: BEGIN OF ty_role_auth,
          field    TYPE xufield,
          val_low  TYPE xuval,
          val_high TYPE xuval,
-         auth     TYPE xuauth,    " Optional explicit instance (CSV col 5); blank = auto-resolve
+         auth     TYPE xuauth,    " Optional explicit instance (CSV col 5); blank = auto-combine
        END OF ty_role_auth,
+       ty_t_pt1250    TYPE STANDARD TABLE OF pt1250,
        ty_t_pt1251    TYPE STANDARD TABLE OF pt1251,
        ty_t_role_auth TYPE STANDARD TABLE OF ty_role_auth.
 
@@ -63,19 +64,47 @@ TYPES: BEGIN OF ty_obj_fld,
          object TYPE xuobject,
          field  TYPE xufield,
          auth   TYPE xuauth,
-       END OF ty_obj_fld.
+       END OF ty_obj_fld,
+       ty_t_obj_fld TYPE STANDARD TABLE OF ty_obj_fld WITH DEFAULT KEY.
 
-" Resolved target instance(s) per (object, explicit auth) CSV group
-" state: 'A' = all instances (0/1 active instance, legacy behaviour), 'S' = selected list,
-"        'C' = already covered (no change), 'E' = ambiguous/invalid (role aborted)
-TYPES: BEGIN OF ty_grp_sel,
-         object TYPE xuobject,
-         auth   TYPE xuauth,
-         state  TYPE c LENGTH 1,
-         sel    TYPE STANDARD TABLE OF xuauth WITH DEFAULT KEY,
-         note   TYPE string,
-       END OF ty_grp_sel,
-       ty_t_grp_sel TYPE HASHED TABLE OF ty_grp_sel WITH UNIQUE KEY object auth.
+TYPES: BEGIN OF ty_val_pair,
+         low  TYPE xuval,
+         high TYPE xuval,
+       END OF ty_val_pair,
+       ty_t_val_pair TYPE STANDARD TABLE OF ty_val_pair WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_inst_fld,
+         field      TYPE xufield,
+         vals       TYPE ty_t_val_pair,
+         orig_vals  TYPE ty_t_val_pair,
+         is_su24    TYPE abap_bool,
+         is_open    TYPE abap_bool,
+         has_u      TYPE abap_bool,
+         overrode_s TYPE abap_bool,
+         orig_neu   TYPE char1,
+         changed    TYPE abap_bool,
+       END OF ty_inst_fld,
+       ty_t_inst_fld TYPE STANDARD TABLE OF ty_inst_fld WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_obj_inst,
+         auth        TYPE xuauth,
+         variant     TYPE pt1250-variant,
+         orig_mod    TYPE char1,
+         orig_neu    TYPE char1,
+         atext       TYPE pt1250-atext,
+         fields      TYPE ty_t_inst_fld,
+         is_new      TYPE abap_bool,
+         soft_del    TYPE abap_bool,
+         merged_into TYPE xuauth,
+         touched     TYPE abap_bool,
+       END OF ty_obj_inst,
+       ty_t_obj_inst TYPE STANDARD TABLE OF ty_obj_inst WITH DEFAULT KEY.
+
+TYPES: BEGIN OF ty_csv_fld_vals,
+         field TYPE xufield,
+         vals  TYPE ty_t_val_pair,
+       END OF ty_csv_fld_vals,
+       ty_t_csv_fld_vals TYPE STANDARD TABLE OF ty_csv_fld_vals WITH DEFAULT KEY.
 
 TYPES: BEGIN OF ty_invalid_item,
          agr_name TYPE string,
@@ -770,22 +799,24 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 FORM process_object_update.
   DATA: ls_res        TYPE ty_alv_result,
-        lt_pt1250     TYPE STANDARD TABLE OF pt1250,
-        lt_pt1251     TYPE STANDARD TABLE OF pt1251,
+        lt_pt1250     TYPE ty_t_pt1250,
+        lt_pt1251     TYPE ty_t_pt1251,
         lt_bapiret    TYPE STANDARD TABLE OF bapiret2,
         lv_agr_chk    TYPE agr_name,
         lv_parent_chk TYPE agr_name,
         lv_upd_cnt    TYPE i,
         lv_skip_cnt   TYPE i,
+        lv_cons_cnt   TYPE i,
         lv_upd_det    TYPE string,
         lv_skip_det   TYPE string,
+        lv_cons_det   TYPE string,
+        lv_prot_det   TYPE string,
         lv_mod1250    TYPE abap_bool,
         lv_gen_subrc  TYPE sy-subrc,
         lv_gen_err    TYPE string,
         lv_save_err   TYPE string,
         lv_chk_color  TYPE char10,
         lv_chk_msg    TYPE c LENGTH 255,
-        lt_grp_sel    TYPE ty_t_grp_sel,
         lv_inst_det   TYPE string,
         lv_cov_det    TYPE string.
 
@@ -813,9 +844,10 @@ FORM process_object_update.
   LOOP AT gt_roles INTO DATA(ls_role).
     CLEAR: ls_res, lt_pt1250, lt_pt1251, lt_bapiret,
            lv_agr_chk, lv_parent_chk, lv_upd_cnt, lv_skip_cnt,
-           lv_upd_det, lv_skip_det, lv_mod1250, lv_gen_subrc,
-           lv_gen_err, lv_save_err, lv_chk_color, lv_chk_msg,
-           lt_grp_sel, lv_inst_det, lv_cov_det.
+           lv_cons_cnt, lv_upd_det, lv_skip_det, lv_cons_det,
+           lv_prot_det, lv_mod1250, lv_gen_subrc, lv_gen_err,
+           lv_save_err, lv_chk_color, lv_chk_msg,
+           lv_inst_det, lv_cov_det.
 
     ls_res-agr_name      = ls_role-agr_name.
     ls_res-auth_file_cnt = ls_role-item_cnt.
@@ -980,7 +1012,7 @@ FORM process_object_update.
     ENDIF.
 
     " Assemble distinct (object, field) pairs from input file for this role
-    DATA: lt_distinct_of TYPE STANDARD TABLE OF ty_obj_fld.
+    DATA: lt_distinct_of TYPE ty_t_obj_fld.
     CLEAR lt_distinct_of.
 
     LOOP AT gt_role_auths INTO DATA(ls_raw_auth) WHERE agr_name = ls_role-agr_name.
@@ -993,61 +1025,53 @@ FORM process_object_update.
     ENDLOOP.
 
     " -----------------------------------------------------------------
-    " 3. Validate & Apply Changes Per (OBJECT, AUTH, FIELD) Instance
-    "    Strict Rules:
-    "      - Never inject foreign objects/fields not already in role
-    "      - Strictly protect Org Level fields (USORG)
-    "      - Validate ACTVT against TACTZ and enforce S_USER_VAL
-    "      - Only rewrite (object, auth, field) instances that actually changed
+    " 3. Validate & Apply Changes:
+    "    - Loop 1: Explicit Col 5 (AGR_1251-AUTH) -> surgical single-instance update
+    "    - Loop 2: Blank Col 5 -> combine role + CSV safely, protect SU24, consolidate lossless
     " -----------------------------------------------------------------
     DATA(lv_sval_abort) = abap_false.
     DATA(lv_sval_msg)   = ``.
 
-    " Pre-resolve all (object, auth) groups on the unmodified snapshot BEFORE any in-memory writes
-    DATA ls_pre_grp TYPE ty_grp_sel.
-    LOOP AT lt_distinct_of INTO DATA(ls_pre_of).
-      IF line_exists( gt_usorg_map[ field = ls_pre_of-field ] ).
+    " Pre-validate explicit Col 5 target instances before any change
+    LOOP AT lt_distinct_of INTO DATA(ls_exp_chk) WHERE auth IS NOT INITIAL.
+      IF line_exists( gt_usorg_map[ field = ls_exp_chk-field ] ).
         CONTINUE.
       ENDIF.
-      DATA(lv_pre_exists) = abap_false.
-      LOOP AT lt_pt1251 INTO DATA(ls_pre_51)
-        WHERE object = ls_pre_of-object AND field = ls_pre_of-field
+      DATA(lv_fld_has_act) = abap_false.
+      LOOP AT lt_pt1251 INTO DATA(ls_ep_chk)
+        WHERE object = ls_exp_chk-object AND field = ls_exp_chk-field
           AND deleted = space AND copied <> 'I'.
         LOOP AT lt_pt1250 TRANSPORTING NO FIELDS
-          WHERE object = ls_pre_51-object AND auth = ls_pre_51-auth
+          WHERE object = ls_ep_chk-object AND auth = ls_ep_chk-auth
             AND deleted = space AND copied <> 'I'.
-          lv_pre_exists = abap_true.
+          lv_fld_has_act = abap_true.
           EXIT.
         ENDLOOP.
-        IF lv_pre_exists = abap_true.
+        IF lv_fld_has_act = abap_true.
           EXIT.
         ENDIF.
       ENDLOOP.
-      IF lv_pre_exists = abap_false.
+      IF lv_fld_has_act = abap_false.
         CONTINUE.
       ENDIF.
-      IF NOT line_exists( lt_grp_sel[ object = ls_pre_of-object auth = ls_pre_of-auth ] ).
-        CLEAR ls_pre_grp.
-        ls_pre_grp-object = ls_pre_of-object.
-        ls_pre_grp-auth   = ls_pre_of-auth.
-        PERFORM resolve_object_instances USING    ls_role-agr_name ls_pre_of-object ls_pre_of-auth
-                                                  lt_pt1250 lt_pt1251
-                                         CHANGING ls_pre_grp-state ls_pre_grp-sel ls_pre_grp-note.
-        INSERT ls_pre_grp INTO TABLE lt_grp_sel.
-        IF ls_pre_grp-state = 'E'.
-          lv_sval_abort = abap_true.
-          lv_sval_msg   = ls_pre_grp-note.
-          EXIT.
-        ELSEIF ls_pre_grp-state = 'C'.
-          lv_cov_det = COND #( WHEN lv_cov_det IS INITIAL THEN ls_pre_grp-note
-                               WHEN strlen( lv_cov_det ) < 200 THEN |{ lv_cov_det }; { ls_pre_grp-note }|
-                               ELSE lv_cov_det ).
-        ENDIF.
+      DATA(lv_exp_ok) = abap_false.
+      LOOP AT lt_pt1250 TRANSPORTING NO FIELDS
+        WHERE object = ls_exp_chk-object AND auth = ls_exp_chk-auth
+          AND deleted = space AND copied <> 'I'.
+        lv_exp_ok = abap_true.
+        EXIT.
+      ENDLOOP.
+      IF lv_exp_ok = abap_false.
+        lv_sval_abort = abap_true.
+        lv_sval_msg   = |Auth instance '{ ls_exp_chk-auth }' of object { ls_exp_chk-object } |
+          && |does not exist or is inactive in role '{ ls_role-agr_name }'. No changes made.|.
+        EXIT.
       ENDIF.
     ENDLOOP.
 
+    " Loop 1: Explicit Col 5 rows (single-instance surgical update)
     IF lv_sval_abort = abap_false.
-      LOOP AT lt_distinct_of INTO DATA(ls_of).
+      LOOP AT lt_distinct_of INTO DATA(ls_of) WHERE auth IS NOT INITIAL.
         IF line_exists( gt_usorg_map[ field = ls_of-field ] ).
           lv_skip_cnt = lv_skip_cnt + 1.
           IF lv_skip_det IS INITIAL.
@@ -1058,40 +1082,49 @@ FORM process_object_update.
           CONTINUE.
         ENDIF.
 
-        " Find all distinct ACTIVE (object, auth) instances containing this field
-        DATA: lt_auth_ids TYPE STANDARD TABLE OF xuauth.
-        CLEAR lt_auth_ids.
+        DATA(lv_has_exp_fld) = abap_false.
         LOOP AT lt_pt1251 INTO DATA(ls_p_chk)
-          WHERE object = ls_of-object AND field = ls_of-field
+          WHERE object = ls_of-object AND auth = ls_of-auth AND field = ls_of-field
             AND deleted = space AND copied <> 'I'.
-          DATA(lv_hdr_active) = abap_false.
           LOOP AT lt_pt1250 TRANSPORTING NO FIELDS
             WHERE object = ls_p_chk-object AND auth = ls_p_chk-auth
               AND deleted = space AND copied <> 'I'.
-            lv_hdr_active = abap_true.
+            lv_has_exp_fld = abap_true.
             EXIT.
           ENDLOOP.
-          IF lv_hdr_active = abap_true.
-            READ TABLE lt_auth_ids WITH KEY table_line = ls_p_chk-auth TRANSPORTING NO FIELDS.
-            IF sy-subrc <> 0.
-              APPEND ls_p_chk-auth TO lt_auth_ids.
-            ENDIF.
+          IF lv_has_exp_fld = abap_true.
+            EXIT.
           ENDIF.
         ENDLOOP.
 
-        IF lt_auth_ids IS INITIAL.
+        IF lv_has_exp_fld = abap_false.
+          DATA(lv_oth_act) = abap_false.
+          LOOP AT lt_pt1251 INTO DATA(ls_o_chk)
+            WHERE object = ls_of-object AND field = ls_of-field
+              AND deleted = space AND copied <> 'I'.
+            LOOP AT lt_pt1250 TRANSPORTING NO FIELDS
+              WHERE object = ls_o_chk-object AND auth = ls_o_chk-auth
+                AND deleted = space AND copied <> 'I'.
+              lv_oth_act = abap_true.
+              EXIT.
+            ENDLOOP.
+            IF lv_oth_act = abap_true.
+              EXIT.
+            ENDIF.
+          ENDLOOP.
           lv_skip_cnt = lv_skip_cnt + 1.
+          DATA(lv_exp_skp) = COND string(
+            WHEN lv_oth_act = abap_true
+            THEN |{ ls_of-object }-{ ls_of-field }(not in { ls_of-auth })|
+            ELSE |{ ls_of-object }-{ ls_of-field }| ).
           IF lv_skip_det IS INITIAL.
-            lv_skip_det = |{ ls_of-object }-{ ls_of-field }|.
+            lv_skip_det = lv_exp_skp.
           ELSEIF strlen( lv_skip_det ) < 150.
-            lv_skip_det = |{ lv_skip_det }, { ls_of-object }-{ ls_of-field }|.
+            lv_skip_det = |{ lv_skip_det }, { lv_exp_skp }|.
           ENDIF.
           CONTINUE.
         ENDIF.
 
-        READ TABLE lt_grp_sel INTO DATA(ls_grp) WITH TABLE KEY object = ls_of-object auth = ls_of-auth.
-
-        " Expand/validate CSV values (TACTZ for ACTVT) before acting on resolved instance
         DATA lt_obj_csv_vals TYPE ty_t_role_auth.
         PERFORM expand_csv_field_vals USING    ls_role-agr_name ls_of-object ls_of-field ls_of-auth
                                       CHANGING lt_obj_csv_vals lv_skip_cnt lv_skip_det.
@@ -1099,47 +1132,16 @@ FORM process_object_update.
           CONTINUE.
         ENDIF.
 
-        CASE ls_grp-state.
-          WHEN 'E'.
-            lv_sval_abort = abap_true.
-            lv_sval_msg   = ls_grp-note.
-            EXIT.
-          WHEN 'C'.
-            CONTINUE.
-          WHEN 'S'.
-            " Keep only the resolved instance(s) that actually contain this field
-            DATA(lt_auth_all) = lt_auth_ids.
-            CLEAR lt_auth_ids.
-            LOOP AT lt_auth_all INTO DATA(lv_auth_keep).
-              IF line_exists( ls_grp-sel[ table_line = lv_auth_keep ] ).
-                APPEND lv_auth_keep TO lt_auth_ids.
-              ENDIF.
-            ENDLOOP.
-            IF lt_auth_ids IS INITIAL.
-              lv_skip_cnt = lv_skip_cnt + 1.
-              DATA(lv_sel_txt) = concat_lines_of( table = ls_grp-sel sep = `/` ).
-              IF lv_skip_det IS INITIAL.
-                lv_skip_det = |{ ls_of-object }-{ ls_of-field }(not in { lv_sel_txt })|.
-              ELSEIF strlen( lv_skip_det ) < 150.
-                lv_skip_det = |{ lv_skip_det }, { ls_of-object }-{ ls_of-field }(not in { lv_sel_txt })|.
-              ENDIF.
-              CONTINUE.
-            ENDIF.
-          WHEN OTHERS.
-            " 'A': zero/one active instance of the object -> unambiguous, legacy behaviour
-        ENDCASE.
+        DATA(lv_any_inst_chg) = abap_false.
+        DATA: lv_disp_val TYPE string.
+        CLEAR lv_disp_val.
 
-      DATA(lv_any_inst_chg) = abap_false.
-      DATA: lv_disp_val TYPE string.
-      CLEAR lv_disp_val.
-
-      LOOP AT lt_auth_ids INTO DATA(lv_auth_id).
         DATA: lt_cur_inst    TYPE STANDARD TABLE OF pt1251,
               lt_target_vals TYPE STANDARD TABLE OF ty_role_auth.
         CLEAR: lt_cur_inst, lt_target_vals.
 
         LOOP AT lt_pt1251 INTO DATA(ls_ci)
-          WHERE object = ls_of-object AND auth = lv_auth_id AND field = ls_of-field
+          WHERE object = ls_of-object AND auth = ls_of-auth AND field = ls_of-field
             AND deleted = space AND copied <> 'I'.
           APPEND ls_ci TO lt_cur_inst.
         ENDLOOP.
@@ -1147,7 +1149,8 @@ FORM process_object_update.
         IF rb_app = abap_true.
           LOOP AT lt_cur_inst INTO DATA(ls_keep_p)
             WHERE low IS NOT INITIAL OR high IS NOT INITIAL.
-            READ TABLE lt_target_vals WITH KEY val_low = ls_keep_p-low val_high = ls_keep_p-high TRANSPORTING NO FIELDS.
+            READ TABLE lt_target_vals WITH KEY val_low = ls_keep_p-low val_high = ls_keep_p-high
+              TRANSPORTING NO FIELDS.
             IF sy-subrc <> 0.
               APPEND VALUE ty_role_auth(
                 agr_name = ls_role-agr_name
@@ -1161,19 +1164,20 @@ FORM process_object_update.
         ENDIF.
 
         LOOP AT lt_obj_csv_vals INTO DATA(ls_new).
-          READ TABLE lt_target_vals WITH KEY val_low = ls_new-val_low val_high = ls_new-val_high TRANSPORTING NO FIELDS.
+          READ TABLE lt_target_vals WITH KEY val_low = ls_new-val_low val_high = ls_new-val_high
+            TRANSPORTING NO FIELDS.
           IF sy-subrc <> 0.
             APPEND ls_new TO lt_target_vals.
           ENDIF.
         ENDLOOP.
 
-        " Symmetric per-instance comparison
         DATA(lv_inst_chg) = abap_false.
         IF lines( lt_cur_inst ) <> lines( lt_target_vals ).
           lv_inst_chg = abap_true.
         ELSE.
           LOOP AT lt_target_vals INTO DATA(ls_tv).
-            READ TABLE lt_cur_inst WITH KEY low = ls_tv-val_low high = ls_tv-val_high TRANSPORTING NO FIELDS.
+            READ TABLE lt_cur_inst WITH KEY low = ls_tv-val_low high = ls_tv-val_high
+              TRANSPORTING NO FIELDS.
             IF sy-subrc <> 0.
               lv_inst_chg = abap_true.
               EXIT.
@@ -1182,9 +1186,8 @@ FORM process_object_update.
         ENDIF.
 
         IF lv_inst_chg = abap_true.
-          " Authority check for added AND deleted/replaced values (S_USER_TCD, S_USER_STA, or S_USER_VAL)
           IF ls_of-object = 'S_START'.
-            PERFORM check_s_start_auth USING ls_of-field lv_auth_id lt_pt1251 lt_target_vals
+            PERFORM check_s_start_auth USING ls_of-field ls_of-auth lt_pt1251 lt_target_vals
                                        CHANGING lv_sval_abort lv_sval_msg.
           ELSE.
             LOOP AT lt_target_vals INTO DATA(ls_sv_chk).
@@ -1223,7 +1226,6 @@ FORM process_object_update.
 
           lv_any_inst_chg = abap_true.
 
-          " Per-instance change detail (shown in Simulation and Real Run results)
           DATA: lv_old_txt TYPE string,
                 lv_new_txt TYPE string.
           CLEAR: lv_old_txt, lv_new_txt.
@@ -1231,22 +1233,24 @@ FORM process_object_update.
             DATA(lv_old_one) = COND string( WHEN ls_old_d-high IS NOT INITIAL
                                             THEN |{ ls_old_d-low }-{ ls_old_d-high }|
                                             ELSE |{ ls_old_d-low }| ).
-            lv_old_txt = COND #( WHEN lv_old_txt IS INITIAL THEN lv_old_one ELSE |{ lv_old_txt },{ lv_old_one }| ).
+            lv_old_txt = COND #( WHEN lv_old_txt IS INITIAL THEN lv_old_one
+                                 ELSE |{ lv_old_txt },{ lv_old_one }| ).
           ENDLOOP.
           LOOP AT lt_target_vals INTO DATA(ls_new_d).
             DATA(lv_new_one) = COND string( WHEN ls_new_d-val_high IS NOT INITIAL
                                             THEN |{ ls_new_d-val_low }-{ ls_new_d-val_high }|
                                             ELSE |{ ls_new_d-val_low }| ).
-            lv_new_txt = COND #( WHEN lv_new_txt IS INITIAL THEN lv_new_one ELSE |{ lv_new_txt },{ lv_new_one }| ).
+            lv_new_txt = COND #( WHEN lv_new_txt IS INITIAL THEN lv_new_one
+                                 ELSE |{ lv_new_txt },{ lv_new_one }| ).
           ENDLOOP.
           IF lv_old_txt IS INITIAL.
             lv_old_txt = '(open)'.
           ENDIF.
           IF strlen( lv_inst_det ) < 400.
+            DATA(lv_det_one) = |{ ls_of-object }/{ ls_of-auth } { ls_of-field }: { lv_old_txt } -> { lv_new_txt }|.
             lv_inst_det = COND #(
-              WHEN lv_inst_det IS INITIAL
-              THEN |{ ls_of-object }/{ lv_auth_id } { ls_of-field }: { lv_old_txt } -> { lv_new_txt }|
-              ELSE |{ lv_inst_det }; { ls_of-object }/{ lv_auth_id } { ls_of-field }: { lv_old_txt } -> { lv_new_txt }| ).
+              WHEN lv_inst_det IS INITIAL THEN lv_det_one
+              ELSE |{ lv_inst_det }; { lv_det_one }| ).
           ENDIF.
 
           READ TABLE lt_target_vals INTO DATA(ls_first_nv) INDEX 1.
@@ -1256,8 +1260,6 @@ FORM process_object_update.
                                   ELSE |{ ls_first_nv-val_low }| ).
           ENDIF.
 
-          " Apply in memory only for this changed (object, auth, field) instance
-          " TPR_ST_MOD: keep 'U' on manual rows/headers; overriding populated 'S'/'M' sets uniform 'M'; open sets 'G'
           READ TABLE lt_cur_inst INTO DATA(ls_tmpl) INDEX 1.
           IF sy-subrc = 0.
             DATA(lv_has_u_fld)    = abap_false.
@@ -1276,7 +1278,7 @@ FORM process_object_update.
               WHEN lv_overrode_std = abap_true THEN 'M'
               ELSE 'G' ).
             LOOP AT lt_pt1250 ASSIGNING FIELD-SYMBOL(<ls_a50>)
-              WHERE object = ls_of-object AND auth = lv_auth_id
+              WHERE object = ls_of-object AND auth = ls_of-auth
                 AND deleted = space AND copied <> 'I'.
               IF <ls_a50>-modified = 'U' OR lv_has_u_fld = abap_true.
                 lv_fld_mod = 'U'.
@@ -1303,7 +1305,7 @@ FORM process_object_update.
               EXIT.
             ENDLOOP.
 
-            DELETE lt_pt1251 WHERE object = ls_of-object AND auth = lv_auth_id
+            DELETE lt_pt1251 WHERE object = ls_of-object AND auth = ls_of-auth
                                AND field = ls_of-field
                                AND deleted = space AND copied <> 'I'.
 
@@ -1323,10 +1325,6 @@ FORM process_object_update.
             ENDLOOP.
           ENDIF.
         ENDIF.
-      ENDLOOP.
-      IF lv_sval_abort = abap_true.
-        EXIT.
-      ENDIF.
 
         IF lv_any_inst_chg = abap_true.
           lv_upd_cnt = lv_upd_cnt + 1.
@@ -1335,6 +1333,30 @@ FORM process_object_update.
           ELSEIF strlen( lv_upd_det ) < 150.
             lv_upd_det = |{ lv_upd_det }, { ls_of-object }-{ ls_of-field }={ lv_disp_val }|.
           ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    " Loop 2: Blank Col 5 objects (combine + SU24 protection + lossless consolidation)
+    IF lv_sval_abort = abap_false.
+      DATA lt_auto_objs TYPE STANDARD TABLE OF xuobject WITH DEFAULT KEY.
+      CLEAR lt_auto_objs.
+      LOOP AT lt_distinct_of INTO DATA(ls_ao) WHERE auth IS INITIAL.
+        READ TABLE lt_auto_objs WITH KEY table_line = ls_ao-object TRANSPORTING NO FIELDS.
+        IF sy-subrc <> 0.
+          APPEND ls_ao-object TO lt_auto_objs.
+        ENDIF.
+      ENDLOOP.
+      LOOP AT lt_auto_objs INTO DATA(lv_auto_obj).
+        PERFORM process_object_auto_group USING    ls_role-agr_name lv_auto_obj lt_distinct_of
+                                          CHANGING lt_pt1250 lt_pt1251 lv_mod1250
+                                                   lv_upd_cnt lv_upd_det
+                                                   lv_skip_cnt lv_skip_det
+                                                   lv_cons_cnt lv_cons_det
+                                                   lv_prot_det lv_inst_det lv_cov_det
+                                                   lv_sval_abort lv_sval_msg.
+        IF lv_sval_abort = abap_true.
+          EXIT.
         ENDIF.
       ENDLOOP.
     ENDIF.
@@ -1366,10 +1388,17 @@ FORM process_object_update.
       SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
         WHERE agr_name = @ls_role-agr_name.
 
-      IF lv_upd_cnt > 0.
+      IF lv_upd_cnt > 0 OR lv_cons_cnt > 0.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'SIMULATE'.
-        ls_res-message = |[Simulated] { lv_upd_cnt } auth field(s) will be updated.|.
+        IF lv_upd_cnt > 0 AND lv_cons_cnt > 0.
+          ls_res-message = |[Simulated] { lv_upd_cnt } auth field(s) will be updated and |
+            && |{ lv_cons_cnt } redundant instance(s) consolidated.|.
+        ELSEIF lv_upd_cnt > 0.
+          ls_res-message = |[Simulated] { lv_upd_cnt } auth field(s) will be updated.|.
+        ELSE.
+          ls_res-message = |[Simulated] { lv_cons_cnt } redundant instance(s) will be consolidated.|.
+        ENDIF.
       ELSE.
         ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
         ls_res-action  = 'UP-TO-DATE'.
@@ -1414,7 +1443,8 @@ FORM process_object_update.
         ls_res-message = |{ ls_res-message } { lv_skip_cnt } item(s) in CSV skipped (not in role / OrgLvl / TACTZ).|.
       ENDIF.
 
-      PERFORM append_instance_notes USING lv_inst_det lv_cov_det CHANGING ls_res-message.
+      PERFORM append_instance_notes USING    lv_inst_det lv_cons_det lv_prot_det lv_cov_det
+                                    CHANGING ls_res-message.
       APPEND ls_res TO gt_results.
       CONTINUE.
     ENDIF.
@@ -1422,7 +1452,7 @@ FORM process_object_update.
     " -----------------------------------------------------------------
     " 5. Real Run Execution (Enqueue held from Step 2 -> Pre-check Gen -> Save -> Timestamp -> Commit -> Dequeue -> Gen)
     " -----------------------------------------------------------------
-    IF lv_upd_cnt > 0.
+    IF lv_upd_cnt > 0 OR lv_cons_cnt > 0.
       " Skip profile generation on Master Role only when truly blank orgs exist (avoids false RED)
       DATA(lv_skip_m_gen) = abap_false.
       IF p_genprf = abap_true AND lv_is_master_role = abap_true.
@@ -1534,6 +1564,13 @@ FORM process_object_update.
         CONTINUE.
       ENDIF.
 
+      DATA(lv_run_chg_txt) = COND string(
+        WHEN lv_upd_cnt > 0 AND lv_cons_cnt > 0
+          THEN |Updated { lv_upd_cnt } auth field(s) & consolidated { lv_cons_cnt } instance(s)|
+        WHEN lv_upd_cnt > 0
+          THEN |Updated { lv_upd_cnt } auth field(s)|
+        ELSE |Consolidated { lv_cons_cnt } redundant instance(s)| ).
+
       " Regenerate Authorization Profile (only check LED when lv_eff_genprf = 'X')
       IF lv_eff_genprf = abap_true.
         PERFORM gen_and_check_role_profile USING    ls_role-agr_name
@@ -1546,23 +1583,23 @@ FORM process_object_update.
         IF lv_chk_color = 'RED'.
           ls_res-status  = gc_status_err.
           ls_res-action  = 'WARNING'.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile Red: { lv_gen_err } { lv_chk_msg }|.
         ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
           ls_res-status  = gc_status_warn.
           ls_res-action  = 'WARNING'.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile warning: { lv_gen_err } { lv_chk_msg }|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile warning: { lv_gen_err } { lv_chk_msg }|.
         ELSEIF lv_chk_color = 'GREEN'.
           ls_res-status  = gc_status_ok.
           ls_res-action  = 'UPDATED'.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile '{ ls_res-profile }' is GREEN.|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile '{ ls_res-profile }' is GREEN.|.
         ELSEIF lv_chk_color = 'YELLOW'.
           ls_res-status  = gc_status_warn.
           ls_res-action  = 'UPDATED'.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile Yellow: { lv_chk_msg }|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile Yellow: { lv_chk_msg }|.
         ELSE.
           ls_res-status  = gc_status_warn.
           ls_res-action  = 'UPDATED'.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile status: { lv_chk_color } { lv_chk_msg }|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile status: { lv_chk_color } { lv_chk_msg }|.
         ENDIF.
       ELSE.
         SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
@@ -1570,9 +1607,9 @@ FORM process_object_update.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'UPDATED'.
         IF lv_skip_m_gen = abap_true AND p_genprf = abap_true.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s) on Master Role (blank orgs: profile generation skipped).|.
+          ls_res-message = |{ lv_run_chg_txt } on Master Role (blank orgs: profile generation skipped).|.
         ELSE.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile regeneration skipped.|.
+          ls_res-message = |{ lv_run_chg_txt }. Profile regeneration skipped.|.
         ENDIF.
       ENDIF.
 
@@ -1659,7 +1696,8 @@ FORM process_object_update.
       ENDIF.
     ENDIF.
 
-    PERFORM append_instance_notes USING lv_inst_det lv_cov_det CHANGING ls_res-message.
+    PERFORM append_instance_notes USING    lv_inst_det lv_cons_det lv_prot_det lv_cov_det
+                                  CHANGING ls_res-message.
     APPEND ls_res TO gt_results.
   ENDLOOP.
 ENDFORM.
@@ -1668,10 +1706,18 @@ ENDFORM.
 *& Form append_instance_notes
 *&---------------------------------------------------------------------*
 FORM append_instance_notes USING    iv_inst_det TYPE string
+                                    iv_cons_det TYPE string
+                                    iv_prot_det TYPE string
                                     iv_cov_det  TYPE string
                            CHANGING cv_message  TYPE string.
   IF iv_inst_det IS NOT INITIAL.
     cv_message = |{ cv_message } Instances: { iv_inst_det }.|.
+  ENDIF.
+  IF iv_cons_det IS NOT INITIAL.
+    cv_message = |{ cv_message } Consolidated: { iv_cons_det }.|.
+  ENDIF.
+  IF iv_prot_det IS NOT INITIAL.
+    cv_message = |{ cv_message } SU24 kept: { iv_prot_det }.|.
   ENDIF.
   IF iv_cov_det IS NOT INITIAL.
     cv_message = |{ cv_message } Already covered: { iv_cov_det }.|.
@@ -1785,8 +1831,8 @@ ENDFORM.
 *& Form val_covers
 *&---------------------------------------------------------------------*
 * Does an existing instance value (iv_ilow/iv_ihigh) grant the CSV value
-* (iv_clow/iv_chigh)? Exact match, full '*', range containment, or
-* pattern match (e.g. 'Z*' covers 'ZFI01' and narrower 'ZFI*').
+* (iv_clow/iv_chigh)? Exact match, '$VARBL' exact equality, full '*',
+* range containment, or safe pattern match (e.g. 'Z*' covers 'ZFI01').
 *&---------------------------------------------------------------------*
 FORM val_covers USING    iv_ilow  TYPE xuval
                          iv_ihigh TYPE xuval
@@ -1794,6 +1840,10 @@ FORM val_covers USING    iv_ilow  TYPE xuval
                          iv_chigh TYPE xuval
                 CHANGING ev_cov   TYPE abap_bool.
   ev_cov = abap_false.
+  IF iv_ilow CP '$*' OR iv_clow CP '$*'.
+    ev_cov = xsdbool( iv_ilow = iv_clow AND iv_ihigh = iv_chigh ).
+    RETURN.
+  ENDIF.
   IF iv_ilow = iv_clow AND iv_ihigh = iv_chigh.
     ev_cov = abap_true.
   ELSEIF iv_ilow = '*' AND iv_ihigh IS INITIAL.
@@ -1830,213 +1880,1344 @@ FORM val_covers USING    iv_ilow  TYPE xuval
 ENDFORM.
 
 *&---------------------------------------------------------------------*
-*& Form resolve_object_instances
+*& Form field_vals_equal
 *&---------------------------------------------------------------------*
-* Decides which active (object, auth) instance(s) a CSV object group
-* targets, using the role data read BEFORE any in-memory change.
-*   ev_state 'A' : 0/1 active instance -> apply as before (unambiguous)
-*   ev_state 'S' : et_sel holds the chosen instance
-*   ev_state 'C' : an instance already covers (Append) / equals (Sync)
-*                  every CSV value of the group -> no change
-*   ev_state 'E' : ambiguous or unknown instance -> abort role (ev_note)
-*&---------------------------------------------------------------------*
-FORM resolve_object_instances USING    iv_role   TYPE agr_name
-                                       iv_object TYPE xuobject
-                                       iv_auth   TYPE xuauth
-                                       it_pt1250 TYPE STANDARD TABLE
-                                       it_pt1251 TYPE ty_t_pt1251
-                              CHANGING ev_state  TYPE c
-                                       et_sel    TYPE STANDARD TABLE
-                                       ev_note   TYPE string.
-  DATA: lt_inst      TYPE STANDARD TABLE OF xuauth,
-        lt_grp       TYPE STANDARD TABLE OF ty_role_auth,
-        lt_grp_flds  TYPE STANDARD TABLE OF xufield,
-        lt_raw_flds  TYPE STANDARD TABLE OF xufield,
-        lt_exp_vals  TYPE ty_t_role_auth,
-        lt_best      TYPE STANDARD TABLE OF xuauth,
-        lv_best      TYPE i VALUE -1,
-        lv_cov       TYPE abap_bool,
-        lv_dummy_skp TYPE i,
-        lv_dummy_det TYPE string,
-        ls_h50       TYPE pt1250.
-
-  CLEAR: ev_state, et_sel, ev_note.
-
-  " Active instances (headers) of this object
-  LOOP AT it_pt1250 INTO ls_h50.
-    IF ls_h50-object = iv_object AND ls_h50-deleted = space AND ls_h50-copied <> 'I'.
-      READ TABLE lt_inst WITH KEY table_line = ls_h50-auth TRANSPORTING NO FIELDS.
-      IF sy-subrc <> 0.
-        APPEND ls_h50-auth TO lt_inst.
-      ENDIF.
-    ENDIF.
-  ENDLOOP.
-
-  " 1. Explicit instance from CSV column 5
-  IF iv_auth IS NOT INITIAL.
-    IF line_exists( lt_inst[ table_line = iv_auth ] ).
-      ev_state = 'S'.
-      APPEND iv_auth TO et_sel.
-    ELSE.
-      ev_state = 'E'.
-      ev_note  = |Auth instance '{ iv_auth }' of object { iv_object } does not exist or is inactive in role '{ iv_role }'. No changes made.|.
-    ENDIF.
+FORM field_vals_equal USING    it_v1 TYPE ty_t_val_pair
+                               it_v2 TYPE ty_t_val_pair
+                      CHANGING ev_eq TYPE abap_bool.
+  ev_eq = abap_false.
+  IF lines( it_v1 ) <> lines( it_v2 ).
     RETURN.
   ENDIF.
-
-  IF lines( lt_inst ) <= 1.
-    ev_state = 'A'.
-    RETURN.
-  ENDIF.
-
-  " Group = all non-org CSV rows (present in role, with ACTVT expanded via TACTZ) without col 5
-  LOOP AT gt_role_auths INTO DATA(ls_g)
-    WHERE agr_name = iv_role AND object = iv_object.
-    IF ls_g-auth IS NOT INITIAL OR line_exists( gt_usorg_map[ field = ls_g-field ] ).
-      CONTINUE.
-    ENDIF.
-    READ TABLE lt_raw_flds WITH KEY table_line = ls_g-field TRANSPORTING NO FIELDS.
+  LOOP AT it_v1 INTO DATA(ls_1).
+    READ TABLE it_v2 WITH KEY low = ls_1-low high = ls_1-high TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
-      APPEND ls_g-field TO lt_raw_flds.
+      RETURN.
     ENDIF.
   ENDLOOP.
-  LOOP AT lt_raw_flds INTO DATA(lv_rf).
-    DATA(lv_rf_in_role) = abap_false.
-    LOOP AT it_pt1251 INTO DATA(ls_rf_chk)
-      WHERE object = iv_object AND field = lv_rf
-        AND deleted = space AND copied <> 'I'.
-      IF line_exists( lt_inst[ table_line = ls_rf_chk-auth ] ).
-        lv_rf_in_role = abap_true.
+  ev_eq = abap_true.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form field_vals_covers
+*&---------------------------------------------------------------------*
+FORM field_vals_covers USING    it_sup TYPE ty_t_val_pair
+                                it_sub TYPE ty_t_val_pair
+                       CHANGING ev_cov TYPE abap_bool.
+  DATA lv_one_cov TYPE abap_bool.
+  ev_cov = abap_false.
+  IF it_sub IS INITIAL.
+    IF it_sup IS INITIAL OR line_exists( it_sup[ low = '*' high = space ] ).
+      ev_cov = abap_true.
+    ENDIF.
+    RETURN.
+  ENDIF.
+  IF it_sup IS INITIAL.
+    RETURN.
+  ENDIF.
+  LOOP AT it_sub INTO DATA(ls_sub).
+    lv_one_cov = abap_false.
+    LOOP AT it_sup INTO DATA(ls_sup).
+      PERFORM val_covers USING ls_sup-low ls_sup-high ls_sub-low ls_sub-high
+                         CHANGING lv_one_cov.
+      IF lv_one_cov = abap_true.
         EXIT.
       ENDIF.
     ENDLOOP.
-    IF lv_rf_in_role = abap_false.
-      CONTINUE.
-    ENDIF.
-    CLEAR: lt_exp_vals, lv_dummy_skp, lv_dummy_det.
-    PERFORM expand_csv_field_vals USING    iv_role iv_object lv_rf space
-                                  CHANGING lt_exp_vals lv_dummy_skp lv_dummy_det.
-    IF lt_exp_vals IS NOT INITIAL.
-      APPEND lv_rf TO lt_grp_flds.
-      APPEND LINES OF lt_exp_vals TO lt_grp.
+    IF lv_one_cov = abap_false.
+      RETURN.
     ENDIF.
   ENDLOOP.
-  IF lt_grp IS INITIAL.
-    ev_state = 'A'.
+  ev_cov = abap_true.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form simplify_field_vals
+*&---------------------------------------------------------------------*
+FORM simplify_field_vals CHANGING ct_vals TYPE ty_t_val_pair.
+  DATA: lt_out  TYPE ty_t_val_pair,
+        lv_i    TYPE i,
+        lv_j    TYPE i,
+        lv_cnt  TYPE i,
+        lv_c_ji TYPE abap_bool,
+        lv_c_ij TYPE abap_bool,
+        lv_drop TYPE abap_bool.
+
+  SORT ct_vals BY low high.
+  DELETE ADJACENT DUPLICATES FROM ct_vals COMPARING low high.
+
+  lv_cnt = lines( ct_vals ).
+  IF lv_cnt <= 1.
     RETURN.
   ENDIF.
 
-  " 2. Coverage: one instance already grants (Append) / exactly equals (Sync) every group value
-  LOOP AT lt_inst INTO DATA(lv_ci).
-    DATA(lv_all) = abap_true.
-    LOOP AT lt_grp_flds INTO DATA(lv_cf).
-      LOOP AT lt_grp INTO DATA(ls_gc) WHERE field = lv_cf.
-        lv_cov = abap_false.
-        LOOP AT it_pt1251 INTO DATA(ls_cv)
-          WHERE object = iv_object AND auth = lv_ci AND field = lv_cf
-            AND deleted = space AND copied <> 'I'.
-          IF rb_app = abap_true.
-            PERFORM val_covers USING ls_cv-low ls_cv-high ls_gc-val_low ls_gc-val_high CHANGING lv_cov.
-          ELSE.
-            lv_cov = xsdbool( ls_cv-low = ls_gc-val_low AND ls_cv-high = ls_gc-val_high ).
+  DO lv_cnt TIMES.
+    lv_i = sy-index.
+    READ TABLE ct_vals INTO DATA(ls_i) INDEX lv_i.
+    IF ls_i-low CP '$*'.
+      APPEND ls_i TO lt_out.
+      CONTINUE.
+    ENDIF.
+    lv_drop = abap_false.
+    DO lv_cnt TIMES.
+      lv_j = sy-index.
+      IF lv_j = lv_i.
+        CONTINUE.
+      ENDIF.
+      READ TABLE ct_vals INTO DATA(ls_j) INDEX lv_j.
+      IF ls_j-low CP '$*'.
+        CONTINUE.
+      ENDIF.
+      PERFORM val_covers USING ls_j-low ls_j-high ls_i-low ls_i-high CHANGING lv_c_ji.
+      IF lv_c_ji = abap_true.
+        PERFORM val_covers USING ls_i-low ls_i-high ls_j-low ls_j-high CHANGING lv_c_ij.
+        IF lv_c_ij = abap_false.
+          lv_drop = abap_true.
+          EXIT.
+        ENDIF.
+      ENDIF.
+    ENDDO.
+    IF lv_drop = abap_false.
+      APPEND ls_i TO lt_out.
+    ENDIF.
+  ENDDO.
+  ct_vals = lt_out.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form inst_covers
+*&---------------------------------------------------------------------*
+FORM inst_covers USING    is_sup TYPE ty_obj_inst
+                          is_sub TYPE ty_obj_inst
+                 CHANGING ev_cov TYPE abap_bool.
+  DATA lv_fcov TYPE abap_bool.
+  ev_cov = abap_false.
+  IF lines( is_sup-fields ) <> lines( is_sub-fields ) OR is_sup-fields IS INITIAL.
+    RETURN.
+  ENDIF.
+  LOOP AT is_sub-fields INTO DATA(ls_fsub).
+    READ TABLE is_sup-fields INTO DATA(ls_fsup) WITH KEY field = ls_fsub-field.
+    IF sy-subrc <> 0.
+      RETURN.
+    ENDIF.
+    PERFORM field_vals_covers USING ls_fsup-vals ls_fsub-vals CHANGING lv_fcov.
+    IF lv_fcov = abap_false.
+      RETURN.
+    ENDIF.
+  ENDLOOP.
+  ev_cov = abap_true.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form can_merge_one_diff_field
+*&---------------------------------------------------------------------*
+FORM can_merge_one_diff_field USING    iv_object   TYPE xuobject
+                                       is_a        TYPE ty_obj_inst
+                                       is_b        TYPE ty_obj_inst
+                              CHANGING ev_can      TYPE abap_bool
+                                       ev_diff_fld TYPE xufield.
+  DATA: lv_diff_cnt TYPE i,
+        lv_cand_fld TYPE xufield,
+        lv_eq       TYPE abap_bool,
+        ls_diff_a   TYPE ty_inst_fld,
+        ls_diff_b   TYPE ty_inst_fld.
+
+  CLEAR: ev_can, ev_diff_fld.
+
+  IF iv_object = 'S_TCODE'
+     AND ( ( is_a-orig_mod = 'S' AND is_b-orig_mod = 'U' )
+           OR ( is_a-orig_mod = 'U' AND is_b-orig_mod = 'S' ) ).
+    RETURN.
+  ENDIF.
+
+  IF lines( is_a-fields ) <> lines( is_b-fields ) OR is_a-fields IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  LOOP AT is_a-fields INTO DATA(ls_fa).
+    READ TABLE is_b-fields INTO DATA(ls_fb) WITH KEY field = ls_fa-field.
+    IF sy-subrc <> 0.
+      RETURN.
+    ENDIF.
+    PERFORM field_vals_equal USING ls_fa-vals ls_fb-vals CHANGING lv_eq.
+    IF lv_eq = abap_false.
+      lv_diff_cnt = lv_diff_cnt + 1.
+      IF lv_diff_cnt > 1.
+        RETURN.
+      ENDIF.
+      lv_cand_fld = ls_fa-field.
+      ls_diff_a   = ls_fa.
+      ls_diff_b   = ls_fb.
+    ENDIF.
+  ENDLOOP.
+
+  IF lv_diff_cnt <> 1.
+    RETURN.
+  ENDIF.
+
+  IF ls_diff_a-vals IS INITIAL OR ls_diff_b-vals IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  LOOP AT ls_diff_a-vals INTO DATA(ls_va) WHERE low CP '$*'.
+    RETURN.
+  ENDLOOP.
+  LOOP AT ls_diff_b-vals INTO DATA(ls_vb) WHERE low CP '$*'.
+    RETURN.
+  ENDLOOP.
+
+  ev_can      = abap_true.
+  ev_diff_fld = lv_cand_fld.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form get_inst_rank
+*&---------------------------------------------------------------------*
+FORM get_inst_rank USING    is_inst TYPE ty_obj_inst
+                   CHANGING ev_rank TYPE i.
+  IF is_inst-is_new = abap_true.
+    ev_rank = 99.
+    RETURN.
+  ENDIF.
+  ev_rank = SWITCH #( is_inst-orig_mod
+    WHEN 'S' THEN 1
+    WHEN 'G' THEN 2
+    WHEN 'M' THEN 3
+    WHEN 'U' THEN 4
+    ELSE 5 ).
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form load_object_instances
+*&---------------------------------------------------------------------*
+FORM load_object_instances USING    iv_object TYPE xuobject
+                                    it_pt1250 TYPE ty_t_pt1250
+                                    it_pt1251 TYPE ty_t_pt1251
+                           CHANGING et_insts  TYPE ty_t_obj_inst.
+  DATA: lt_hdrs  TYPE ty_t_pt1250,
+        lt_flds  TYPE STANDARD TABLE OF xufield,
+        ls_inst  TYPE ty_obj_inst,
+        ls_fld   TYPE ty_inst_fld,
+        lv_all_s TYPE abap_bool.
+
+  CLEAR et_insts.
+
+  LOOP AT it_pt1250 INTO DATA(ls_h)
+    WHERE object = iv_object AND deleted = space AND copied <> 'I'.
+    READ TABLE lt_hdrs WITH KEY auth = ls_h-auth TRANSPORTING NO FIELDS.
+    IF sy-subrc <> 0.
+      APPEND ls_h TO lt_hdrs.
+    ENDIF.
+  ENDLOOP.
+
+  LOOP AT lt_hdrs INTO DATA(ls_hdr).
+    CLEAR: ls_inst, lt_flds.
+    ls_inst-auth     = ls_hdr-auth.
+    ls_inst-variant  = ls_hdr-variant.
+    ls_inst-orig_mod = ls_hdr-modified.
+    ls_inst-orig_neu = ls_hdr-neu.
+    ls_inst-atext    = ls_hdr-atext.
+
+    LOOP AT it_pt1251 INTO DATA(ls_p)
+      WHERE object = iv_object AND auth = ls_hdr-auth
+        AND deleted = space AND copied <> 'I'.
+      READ TABLE lt_flds WITH KEY table_line = ls_p-field TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND ls_p-field TO lt_flds.
+      ENDIF.
+    ENDLOOP.
+    SORT lt_flds.
+
+    LOOP AT lt_flds INTO DATA(lv_f).
+      CLEAR ls_fld.
+      ls_fld-field = lv_f.
+      lv_all_s     = abap_true.
+      LOOP AT it_pt1251 INTO DATA(ls_row)
+        WHERE object = iv_object AND auth = ls_hdr-auth AND field = lv_f
+          AND deleted = space AND copied <> 'I'.
+        IF ls_row-low IS NOT INITIAL OR ls_row-high IS NOT INITIAL.
+          READ TABLE ls_fld-vals WITH KEY low = ls_row-low high = ls_row-high
+            TRANSPORTING NO FIELDS.
+          IF sy-subrc <> 0.
+            APPEND VALUE ty_val_pair( low = ls_row-low high = ls_row-high ) TO ls_fld-vals.
           ENDIF.
-          IF lv_cov = abap_true.
-            EXIT.
+        ENDIF.
+        IF ls_row-modified = 'U'.
+          ls_fld-has_u = abap_true.
+          lv_all_s     = abap_false.
+        ELSEIF ls_row-modified = 'M'.
+          ls_fld-overrode_s = abap_true.
+          lv_all_s          = abap_false.
+        ELSEIF ls_row-modified = 'S'.
+          IF ls_row-low IS NOT INITIAL OR ls_row-high IS NOT INITIAL.
+            ls_fld-overrode_s = abap_true.
+          ENDIF.
+        ELSE.
+          lv_all_s = abap_false.
+        ENDIF.
+        IF ls_fld-orig_neu IS INITIAL AND ls_row-neu IS NOT INITIAL.
+          ls_fld-orig_neu = ls_row-neu.
+        ENDIF.
+      ENDLOOP.
+      SORT ls_fld-vals BY low high.
+      ls_fld-orig_vals = ls_fld-vals.
+      ls_fld-is_open = xsdbool(
+        ls_fld-vals IS INITIAL
+        OR ( lines( ls_fld-vals ) = 1
+             AND ls_fld-vals[ 1 ]-low = '*'
+             AND ls_fld-vals[ 1 ]-high IS INITIAL ) ).
+      ls_fld-is_su24 = xsdbool(
+        ls_fld-is_open = abap_false
+        AND lv_all_s = abap_true
+        AND ls_fld-vals IS NOT INITIAL ).
+      APPEND ls_fld TO ls_inst-fields.
+    ENDLOOP.
+    APPEND ls_inst TO et_insts.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form consolidate_object_instances
+*&---------------------------------------------------------------------*
+FORM consolidate_object_instances USING    iv_object TYPE xuobject
+                                  CHANGING ct_insts  TYPE ty_t_obj_inst.
+  DATA: lv_changed  TYPE abap_bool,
+        lv_n        TYPE i,
+        lv_i        TYPE i,
+        lv_j        TYPE i,
+        lv_keep     TYPE i,
+        lv_drop     TYPE i,
+        lv_ri       TYPE i,
+        lv_rj       TYPE i,
+        lv_cov_ij   TYPE abap_bool,
+        lv_cov_ji   TYPE abap_bool,
+        lv_can_m    TYPE abap_bool,
+        lv_diff_fld TYPE xufield,
+        lv_feq      TYPE abap_bool,
+        ls_nf       TYPE ty_inst_fld,
+        ls_dv       TYPE ty_val_pair.
+
+  DO.
+    lv_changed = abap_false.
+    lv_n = lines( ct_insts ).
+    IF lv_n <= 1.
+      EXIT.
+    ENDIF.
+
+    " Pass 1: Subsumption / Duplicate Elimination
+    lv_i = 1.
+    WHILE lv_i < lv_n AND lv_changed = abap_false.
+      ASSIGN ct_insts[ lv_i ] TO FIELD-SYMBOL(<ls_inst_i>).
+      IF <ls_inst_i>-soft_del = abap_false.
+        lv_j = lv_i + 1.
+        WHILE lv_j <= lv_n AND lv_changed = abap_false.
+          ASSIGN ct_insts[ lv_j ] TO FIELD-SYMBOL(<ls_inst_j>).
+          IF <ls_inst_j>-soft_del = abap_false.
+            PERFORM inst_covers USING <ls_inst_i> <ls_inst_j> CHANGING lv_cov_ij.
+            PERFORM inst_covers USING <ls_inst_j> <ls_inst_i> CHANGING lv_cov_ji.
+            IF lv_cov_ij = abap_true OR lv_cov_ji = abap_true.
+              IF lv_cov_ij = abap_true AND lv_cov_ji = abap_true.
+                PERFORM get_inst_rank USING <ls_inst_i> CHANGING lv_ri.
+                PERFORM get_inst_rank USING <ls_inst_j> CHANGING lv_rj.
+                IF lv_ri <= lv_rj.
+                  lv_keep = lv_i.
+                  lv_drop = lv_j.
+                ELSE.
+                  lv_keep = lv_j.
+                  lv_drop = lv_i.
+                ENDIF.
+              ELSEIF lv_cov_ij = abap_true.
+                lv_keep = lv_i.
+                lv_drop = lv_j.
+              ELSE.
+                lv_keep = lv_j.
+                lv_drop = lv_i.
+              ENDIF.
+
+              IF iv_object = 'S_TCODE'
+                 AND ct_insts[ lv_drop ]-orig_mod = 'S'
+                 AND ct_insts[ lv_keep ]-orig_mod = 'U'.
+                lv_j = lv_j + 1.
+                CONTINUE.
+              ENDIF.
+
+              IF ct_insts[ lv_keep ]-is_new = abap_true
+                 AND ct_insts[ lv_drop ]-is_new = abap_false.
+                ASSIGN ct_insts[ lv_keep ] TO FIELD-SYMBOL(<ls_src_new>).
+                ASSIGN ct_insts[ lv_drop ] TO FIELD-SYMBOL(<ls_dst_old>).
+                LOOP AT <ls_src_new>-fields INTO ls_nf.
+                  READ TABLE <ls_dst_old>-fields ASSIGNING FIELD-SYMBOL(<ls_df>)
+                    WITH KEY field = ls_nf-field.
+                  IF sy-subrc = 0.
+                    PERFORM field_vals_equal USING <ls_df>-vals ls_nf-vals CHANGING lv_feq.
+                    IF lv_feq = abap_false.
+                      <ls_df>-vals    = ls_nf-vals.
+                      <ls_df>-changed = abap_true.
+                      <ls_dst_old>-touched = abap_true.
+                    ENDIF.
+                  ENDIF.
+                ENDLOOP.
+                DELETE ct_insts INDEX lv_keep.
+              ELSEIF ct_insts[ lv_drop ]-is_new = abap_true.
+                DELETE ct_insts INDEX lv_drop.
+              ELSE.
+                ASSIGN ct_insts[ lv_drop ] TO FIELD-SYMBOL(<ls_drop1>).
+                <ls_drop1>-soft_del    = abap_true.
+                <ls_drop1>-merged_into = ct_insts[ lv_keep ]-auth.
+              ENDIF.
+              lv_changed = abap_true.
+            ENDIF.
+          ENDIF.
+          lv_j = lv_j + 1.
+        ENDWHILE.
+      ENDIF.
+      lv_i = lv_i + 1.
+    ENDWHILE.
+
+    IF lv_changed = abap_true.
+      CONTINUE.
+    ENDIF.
+
+    " Pass 2: Single-Field Lossless Factorization
+    lv_i = 1.
+    WHILE lv_i < lv_n AND lv_changed = abap_false.
+      ASSIGN ct_insts[ lv_i ] TO <ls_inst_i>.
+      IF <ls_inst_i>-soft_del = abap_false.
+        lv_j = lv_i + 1.
+        WHILE lv_j <= lv_n AND lv_changed = abap_false.
+          ASSIGN ct_insts[ lv_j ] TO <ls_inst_j>.
+          IF <ls_inst_j>-soft_del = abap_false.
+            PERFORM can_merge_one_diff_field USING    iv_object <ls_inst_i> <ls_inst_j>
+                                             CHANGING lv_can_m lv_diff_fld.
+            IF lv_can_m = abap_true.
+              PERFORM get_inst_rank USING <ls_inst_i> CHANGING lv_ri.
+              PERFORM get_inst_rank USING <ls_inst_j> CHANGING lv_rj.
+              IF lv_ri <= lv_rj.
+                lv_keep = lv_i.
+                lv_drop = lv_j.
+              ELSE.
+                lv_keep = lv_j.
+                lv_drop = lv_i.
+              ENDIF.
+
+              ASSIGN ct_insts[ lv_keep ] TO FIELD-SYMBOL(<ls_keep2>).
+              ASSIGN ct_insts[ lv_drop ] TO FIELD-SYMBOL(<ls_drop2>).
+              READ TABLE <ls_keep2>-fields ASSIGNING FIELD-SYMBOL(<ls_kf>)
+                WITH KEY field = lv_diff_fld.
+              READ TABLE <ls_drop2>-fields ASSIGNING FIELD-SYMBOL(<ls_df2>)
+                WITH KEY field = lv_diff_fld.
+              IF sy-subrc = 0 AND <ls_kf> IS ASSIGNED.
+                LOOP AT <ls_df2>-vals INTO ls_dv.
+                  APPEND ls_dv TO <ls_kf>-vals.
+                ENDLOOP.
+                PERFORM simplify_field_vals CHANGING <ls_kf>-vals.
+                <ls_kf>-changed   = abap_true.
+                <ls_keep2>-touched = abap_true.
+              ENDIF.
+
+              IF <ls_drop2>-is_new = abap_true.
+                DELETE ct_insts INDEX lv_drop.
+              ELSE.
+                <ls_drop2>-soft_del    = abap_true.
+                <ls_drop2>-merged_into = <ls_keep2>-auth.
+              ENDIF.
+              lv_changed = abap_true.
+            ENDIF.
+          ENDIF.
+          lv_j = lv_j + 1.
+        ENDWHILE.
+      ENDIF.
+      lv_i = lv_i + 1.
+    ENDWHILE.
+
+    IF lv_changed = abap_false.
+      EXIT.
+    ENDIF.
+  ENDDO.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form alloc_new_auth_slot
+*&---------------------------------------------------------------------*
+FORM alloc_new_auth_slot USING    it_pt1250 TYPE ty_t_pt1250
+                         CHANGING ev_auth   TYPE xuauth.
+  DATA lv_cnt TYPE i VALUE 0.
+  CLEAR ev_auth.
+  DO 999 TIMES.
+    IF lv_cnt < 100.
+      ev_auth = |__________{ lv_cnt WIDTH = 2 ALIGN = RIGHT PAD = '0' }|.
+    ELSE.
+      ev_auth = |________{ lv_cnt WIDTH = 4 ALIGN = RIGHT PAD = '0' }|.
+    ENDIF.
+    READ TABLE it_pt1250 TRANSPORTING NO FIELDS WITH KEY auth = ev_auth.
+    IF sy-subrc <> 0.
+      RETURN.
+    ENDIF.
+    lv_cnt = lv_cnt + 1.
+  ENDDO.
+  CLEAR ev_auth.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_s_start_combo_auth
+*&---------------------------------------------------------------------*
+FORM check_s_start_combo_auth USING    it_flds  TYPE ty_t_inst_fld
+                              CHANGING cv_abort TYPE abap_bool
+                                       cv_msg   TYPE string.
+  DATA: lt_p  TYPE STANDARD TABLE OF xuval,
+        lt_t  TYPE STANDARD TABLE OF xuval,
+        lt_n  TYPE STANDARD TABLE OF xuval,
+        lv_rc TYPE sysubrc,
+        lv_lo TYPE xuval,
+        lv_hi TYPE xuval,
+        lv_c  TYPE xuval.
+
+  CLEAR: cv_abort, cv_msg.
+
+  AUTHORITY-CHECK OBJECT 'S_USER_STA'
+    ID 'AUTHPGMID'  DUMMY
+    ID 'AUTHOBJTYP' DUMMY
+    ID 'AUTHOBJNAM' DUMMY.
+  IF sy-subrc <> 0.
+    cv_abort = abap_true.
+    cv_msg   = 'No authorization (S_USER_STA) for S_START.'.
+    RETURN.
+  ENDIF.
+
+  LOOP AT it_flds INTO DATA(ls_f).
+    LOOP AT ls_f-vals INTO DATA(ls_v).
+      IF ( ls_v-low IS INITIAL OR ls_v-low = '-1' OR ls_v-low = '$'
+           OR ls_v-low = ''' ''' OR ls_v-low = '''''' )
+         AND ls_v-high IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      lv_lo = COND xuval( WHEN ls_v-low = ''' ''' OR ls_v-low = '''''' THEN space ELSE ls_v-low ).
+      lv_hi = COND xuval( WHEN ls_v-high = ''' ''' OR ls_v-high = '''''' THEN space ELSE ls_v-high ).
+      lv_c  = COND xuval( WHEN ls_v-high IS NOT INITIAL AND lv_hi <> lv_lo THEN '*' ELSE lv_lo ).
+      IF lv_c IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      CASE ls_f-field.
+        WHEN 'AUTHPGMID'.  APPEND lv_c TO lt_p.
+        WHEN 'AUTHOBJTYP'. APPEND lv_c TO lt_t.
+        WHEN 'AUTHOBJNAM'. APPEND lv_c TO lt_n.
+      ENDCASE.
+    ENDLOOP.
+  ENDLOOP.
+
+  IF lt_p IS INITIAL. APPEND space TO lt_p. ENDIF.
+  IF lt_t IS INITIAL. APPEND space TO lt_t. ENDIF.
+  IF lt_n IS INITIAL. APPEND space TO lt_n. ENDIF.
+
+  LOOP AT lt_p INTO DATA(lv_p).
+    LOOP AT lt_t INTO DATA(lv_t).
+      LOOP AT lt_n INTO DATA(lv_n).
+        PERFORM exec_s_user_sta_check USING lv_p lv_t lv_n CHANGING lv_rc.
+        IF lv_rc <> 0.
+          cv_abort = abap_true.
+          cv_msg   = |No authorization (S_USER_STA) for S_START [{ lv_p }/{ lv_t }/{ lv_n }].|.
+          RETURN.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form verify_auto_group_auth
+*&---------------------------------------------------------------------*
+FORM verify_auto_group_auth USING    iv_object TYPE xuobject
+                                     it_insts  TYPE ty_t_obj_inst
+                            CHANGING cv_abort  TYPE abap_bool
+                                     cv_msg    TYPE string.
+  DATA: ls_surv     TYPE ty_obj_inst,
+        lv_hops     TYPE i,
+        lv_found_sv TYPE abap_bool,
+        lt_one_sub  TYPE ty_t_val_pair,
+        lv_cov_one  TYPE abap_bool,
+        lv_eq       TYPE abap_bool,
+        lv_any_chg  TYPE abap_bool,
+        lt_orig_f   TYPE ty_t_inst_fld,
+        ls_of_row   TYPE ty_inst_fld,
+        lv_rem_s    TYPE abap_bool.
+
+  CLEAR: cv_abort, cv_msg.
+
+  LOOP AT it_insts INTO DATA(ls_inst).
+    IF ls_inst-soft_del = abap_true AND ls_inst-is_new = abap_false.
+      " Trace final active survivor (follows transitive consolidation chains)
+      READ TABLE it_insts INTO ls_surv WITH KEY auth = ls_inst-merged_into.
+      IF sy-subrc <> 0.
+        CONTINUE.
+      ENDIF.
+      lv_hops = lines( it_insts ).
+      lv_found_sv = abap_true.
+      WHILE ls_surv-soft_del = abap_true AND lv_hops > 0.
+        READ TABLE it_insts INTO ls_surv WITH KEY auth = ls_surv-merged_into.
+        IF sy-subrc <> 0.
+          lv_found_sv = abap_false.
+          EXIT.
+        ENDIF.
+        lv_hops = lv_hops - 1.
+      ENDWHILE.
+      IF lv_found_sv = abap_false OR ls_surv-soft_del = abap_true.
+        CONTINUE.
+      ENDIF.
+
+      lv_rem_s = abap_false.
+      LOOP AT ls_inst-fields INTO DATA(ls_fd) WHERE NOT ( field IS INITIAL ).
+        IF line_exists( gt_usorg_map[ field = ls_fd-field ] ).
+          CONTINUE.
+        ENDIF.
+        READ TABLE ls_surv-fields INTO DATA(ls_sfd) WITH KEY field = ls_fd-field.
+        LOOP AT ls_fd-orig_vals INTO DATA(ls_ovd)
+          WHERE ( low IS NOT INITIAL OR high IS NOT INITIAL )
+            AND low <> '-1' AND low <> '$'.
+          IF ls_ovd-low CP '$*'.
+            CONTINUE.
+          ENDIF.
+          CLEAR lt_one_sub.
+          APPEND ls_ovd TO lt_one_sub.
+          lv_cov_one = abap_false.
+          IF ls_sfd-field = ls_fd-field.
+            PERFORM field_vals_covers USING ls_sfd-vals lt_one_sub CHANGING lv_cov_one.
+          ENDIF.
+          IF lv_cov_one = abap_false.
+            IF iv_object = 'S_START'.
+              lv_rem_s = abap_true.
+            ELSE.
+              PERFORM check_obj_val_auth USING    iv_object ls_fd-field ls_ovd-low ls_ovd-high
+                                         CHANGING cv_abort cv_msg.
+              IF cv_abort = abap_true.
+                RETURN.
+              ENDIF.
+            ENDIF.
           ENDIF.
         ENDLOOP.
-        IF lv_cov = abap_false.
-          lv_all = abap_false.
+      ENDLOOP.
+      IF iv_object = 'S_START' AND lv_rem_s = abap_true.
+        CLEAR lt_orig_f.
+        LOOP AT ls_inst-fields INTO DATA(ls_so_f).
+          ls_of_row = ls_so_f.
+          ls_of_row-vals = ls_so_f-orig_vals.
+          APPEND ls_of_row TO lt_orig_f.
+        ENDLOOP.
+        PERFORM check_s_start_combo_auth USING lt_orig_f CHANGING cv_abort cv_msg.
+        IF cv_abort = abap_true.
+          RETURN.
+        ENDIF.
+      ENDIF.
+
+    ELSEIF ls_inst-is_new = abap_true AND ls_inst-soft_del = abap_false.
+      IF iv_object = 'S_START'.
+        PERFORM check_s_start_combo_auth USING ls_inst-fields CHANGING cv_abort cv_msg.
+        IF cv_abort = abap_true.
+          RETURN.
+        ENDIF.
+      ELSE.
+        LOOP AT ls_inst-fields INTO DATA(ls_fn).
+          IF line_exists( gt_usorg_map[ field = ls_fn-field ] ).
+            CONTINUE.
+          ENDIF.
+          LOOP AT ls_fn-vals INTO DATA(ls_vn)
+            WHERE ( low IS NOT INITIAL OR high IS NOT INITIAL )
+              AND low <> '-1' AND low <> '$'.
+            IF ls_vn-low CP '$*'.
+              CONTINUE.
+            ENDIF.
+            PERFORM check_obj_val_auth USING    iv_object ls_fn-field ls_vn-low ls_vn-high
+                                       CHANGING cv_abort cv_msg.
+            IF cv_abort = abap_true.
+              RETURN.
+            ENDIF.
+          ENDLOOP.
+        ENDLOOP.
+      ENDIF.
+
+    ELSEIF ls_inst-soft_del = abap_false.
+      lv_any_chg = abap_false.
+      LOOP AT ls_inst-fields INTO DATA(ls_fs).
+        IF line_exists( gt_usorg_map[ field = ls_fs-field ] ).
+          CONTINUE.
+        ENDIF.
+        PERFORM field_vals_equal USING ls_fs-orig_vals ls_fs-vals CHANGING lv_eq.
+        IF lv_eq = abap_false.
+          lv_any_chg = abap_true.
+          IF iv_object <> 'S_START'.
+            LOOP AT ls_fs-vals INTO DATA(ls_va2).
+              READ TABLE ls_fs-orig_vals WITH KEY low = ls_va2-low high = ls_va2-high
+                TRANSPORTING NO FIELDS.
+              IF sy-subrc <> 0.
+                PERFORM check_obj_val_auth USING    iv_object ls_fs-field ls_va2-low ls_va2-high
+                                           CHANGING cv_abort cv_msg.
+                IF cv_abort = abap_true.
+                  RETURN.
+                ENDIF.
+              ENDIF.
+            ENDLOOP.
+            LOOP AT ls_fs-orig_vals INTO DATA(ls_vr2)
+              WHERE ( low IS NOT INITIAL OR high IS NOT INITIAL )
+                AND low <> '-1' AND low <> '$'.
+              IF ls_vr2-low CP '$*'.
+                CONTINUE.
+              ENDIF.
+              READ TABLE ls_fs-vals WITH KEY low = ls_vr2-low high = ls_vr2-high
+                TRANSPORTING NO FIELDS.
+              IF sy-subrc <> 0.
+                PERFORM check_obj_val_auth USING    iv_object ls_fs-field ls_vr2-low ls_vr2-high
+                                           CHANGING cv_abort cv_msg.
+                IF cv_abort = abap_true.
+                  RETURN.
+                ENDIF.
+              ENDIF.
+            ENDLOOP.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+      IF iv_object = 'S_START' AND lv_any_chg = abap_true.
+        PERFORM check_s_start_combo_auth USING ls_inst-fields CHANGING cv_abort cv_msg.
+        IF cv_abort = abap_true.
+          RETURN.
+        ENDIF.
+        CLEAR lt_orig_f.
+        LOOP AT ls_inst-fields INTO DATA(ls_so_f2).
+          ls_of_row = ls_so_f2.
+          ls_of_row-vals = ls_so_f2-orig_vals.
+          APPEND ls_of_row TO lt_orig_f.
+        ENDLOOP.
+        PERFORM check_s_start_combo_auth USING lt_orig_f CHANGING cv_abort cv_msg.
+        IF cv_abort = abap_true.
+          RETURN.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form apply_auto_group_changes
+*&---------------------------------------------------------------------*
+FORM apply_auto_group_changes USING    iv_object   TYPE xuobject
+                                       it_insts    TYPE ty_t_obj_inst
+                                       it_csv_flds TYPE ty_t_csv_fld_vals
+                                       iv_cov_note TYPE string
+                              CHANGING ct_pt1250   TYPE ty_t_pt1250
+                                       ct_pt1251   TYPE ty_t_pt1251
+                                       cv_mod1250  TYPE abap_bool
+                                       cv_upd_cnt  TYPE i
+                                       cv_upd_det  TYPE string
+                                       cv_cons_cnt TYPE i
+                                       cv_cons_det TYPE string
+                                       cv_inst_det TYPE string
+                                       cv_cov_det  TYPE string
+                                       cv_abort    TYPE abap_bool
+                                       cv_msg      TYPE string.
+  TYPES: BEGIN OF ty_upd_fld_disp,
+           field    TYPE xufield,
+           disp_val TYPE string,
+         END OF ty_upd_fld_disp.
+
+  DATA: lt_upd_flds     TYPE STANDARD TABLE OF ty_upd_fld_disp WITH DEFAULT KEY,
+        lt_orig_rows    TYPE ty_t_pt1251,
+        lv_obj_cons_cnt TYPE i,
+        lv_eq           TYPE abap_bool,
+        lv_fld_mod      TYPE char1,
+        ls_tmpl         TYPE pt1251,
+        ls_new_51       TYPE pt1251,
+        lv_new_auth     TYPE xuauth,
+        lv_atext        TYPE pt1250-atext,
+        lv_old_txt      TYPE string,
+        lv_new_txt      TYPE string,
+        lv_one_txt      TYPE string,
+        lv_first_disp   TYPE string,
+        lv_new_det      TYPE string,
+        lv_cons_one     TYPE string.
+
+  CLEAR: cv_abort, cv_msg.
+
+  LOOP AT it_insts INTO DATA(ls_inst).
+    IF ls_inst-soft_del = abap_true AND ls_inst-is_new = abap_false.
+      LOOP AT ct_pt1250 ASSIGNING FIELD-SYMBOL(<ls_d50>)
+        WHERE object = iv_object AND auth = ls_inst-auth
+          AND deleted = space AND copied <> 'I'.
+        <ls_d50>-deleted = 'X'.
+        cv_mod1250 = abap_true.
+      ENDLOOP.
+      LOOP AT ct_pt1251 ASSIGNING FIELD-SYMBOL(<ls_d51>)
+        WHERE object = iv_object AND auth = ls_inst-auth
+          AND deleted = space AND copied <> 'I'.
+        <ls_d51>-deleted = 'X'.
+      ENDLOOP.
+      lv_obj_cons_cnt = lv_obj_cons_cnt + 1.
+      cv_cons_cnt = cv_cons_cnt + 1.
+      IF strlen( cv_cons_det ) < 250.
+        lv_cons_one = |{ iv_object }/{ ls_inst-auth }->{ ls_inst-merged_into }|.
+        cv_cons_det = COND #( WHEN cv_cons_det IS INITIAL THEN lv_cons_one
+                              ELSE |{ cv_cons_det }; { lv_cons_one }| ).
+      ENDIF.
+
+    ELSEIF ls_inst-is_new = abap_true AND ls_inst-soft_del = abap_false.
+      PERFORM alloc_new_auth_slot USING ct_pt1250 CHANGING lv_new_auth.
+      IF lv_new_auth IS INITIAL.
+        cv_abort = abap_true.
+        cv_msg   = |Cannot allocate new AGR_1250-AUTH slot for object { iv_object }.|.
+        RETURN.
+      ENDIF.
+      lv_atext = ls_inst-atext.
+      IF lv_atext IS INITIAL.
+        SELECT SINGLE ttext FROM tobjt
+          WHERE langu = @sy-langu AND object = @iv_object
+          INTO @lv_atext.
+        IF sy-subrc <> 0.
+          SELECT SINGLE ttext FROM tobjt
+            WHERE langu = 'E' AND object = @iv_object
+            INTO @lv_atext.
+        ENDIF.
+      ENDIF.
+      APPEND VALUE pt1250(
+        object   = iv_object
+        auth     = lv_new_auth
+        variant  = ls_inst-variant
+        modified = 'U'
+        copied   = space
+        neu      = 'O'
+        deleted  = space
+        atext    = lv_atext
+      ) TO ct_pt1250.
+      cv_mod1250 = abap_true.
+
+      CLEAR lv_new_det.
+      LOOP AT ls_inst-fields INTO DATA(ls_nf).
+        IF ls_nf-vals IS INITIAL.
+          APPEND VALUE pt1251(
+            object   = iv_object
+            auth     = lv_new_auth
+            variant  = ls_inst-variant
+            field    = ls_nf-field
+            modified = 'U'
+            copied   = space
+            neu      = 'O'
+            deleted  = space
+          ) TO ct_pt1251.
+        ELSE.
+          CLEAR lv_new_txt.
+          LOOP AT ls_nf-vals INTO DATA(ls_nv).
+            APPEND VALUE pt1251(
+              object   = iv_object
+              auth     = lv_new_auth
+              variant  = ls_inst-variant
+              field    = ls_nf-field
+              low      = ls_nv-low
+              high     = ls_nv-high
+              modified = COND char1( WHEN ls_nv-low CP '$*' THEN 'S' ELSE 'U' )
+              copied   = space
+              neu      = 'O'
+              deleted  = space
+            ) TO ct_pt1251.
+            lv_one_txt = COND #( WHEN ls_nv-high IS NOT INITIAL
+                                 THEN |{ ls_nv-low }-{ ls_nv-high }|
+                                 ELSE |{ ls_nv-low }| ).
+            lv_new_txt = COND #( WHEN lv_new_txt IS INITIAL THEN lv_one_txt
+                                 ELSE |{ lv_new_txt },{ lv_one_txt }| ).
+          ENDLOOP.
+          IF line_exists( it_csv_flds[ field = ls_nf-field ] ).
+            lv_new_det = COND #( WHEN lv_new_det IS INITIAL THEN |{ ls_nf-field }={ lv_new_txt }|
+                                 ELSE |{ lv_new_det }, { ls_nf-field }={ lv_new_txt }| ).
+            READ TABLE lt_upd_flds WITH KEY field = ls_nf-field TRANSPORTING NO FIELDS.
+            IF sy-subrc <> 0.
+              READ TABLE ls_nf-vals INTO DATA(ls_nv1) INDEX 1.
+              lv_first_disp = COND #( WHEN ls_nv1-high IS NOT INITIAL
+                                      THEN |{ ls_nv1-low }-{ ls_nv1-high }|
+                                      ELSE |{ ls_nv1-low }| ).
+              APPEND VALUE ty_upd_fld_disp( field = ls_nf-field disp_val = lv_first_disp )
+                TO lt_upd_flds.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+      IF lv_new_det IS NOT INITIAL AND strlen( cv_inst_det ) < 400.
+        DATA(lv_new_note) = |{ iv_object }/{ lv_new_auth }(NEW) { lv_new_det }|.
+        cv_inst_det = COND #( WHEN cv_inst_det IS INITIAL THEN lv_new_note
+                              ELSE |{ cv_inst_det }; { lv_new_note }| ).
+      ENDIF.
+
+    ELSEIF ls_inst-soft_del = abap_false.
+      LOOP AT ls_inst-fields INTO DATA(ls_sf).
+        PERFORM field_vals_equal USING ls_sf-orig_vals ls_sf-vals CHANGING lv_eq.
+        IF lv_eq = abap_true.
+          CONTINUE.
+        ENDIF.
+
+        CLEAR lt_orig_rows.
+        LOOP AT ct_pt1251 INTO DATA(ls_o51)
+          WHERE object = iv_object AND auth = ls_inst-auth AND field = ls_sf-field
+            AND deleted = space AND copied <> 'I'.
+          APPEND ls_o51 TO lt_orig_rows.
+        ENDLOOP.
+        READ TABLE lt_orig_rows INTO ls_tmpl INDEX 1.
+        IF sy-subrc <> 0.
+          CONTINUE.
+        ENDIF.
+
+        lv_fld_mod = COND char1(
+          WHEN ls_sf-has_u = abap_true      THEN 'U'
+          WHEN ls_sf-overrode_s = abap_true THEN 'M'
+          ELSE 'G' ).
+        LOOP AT ct_pt1250 ASSIGNING FIELD-SYMBOL(<ls_a50>)
+          WHERE object = iv_object AND auth = ls_inst-auth
+            AND deleted = space AND copied <> 'I'.
+          IF <ls_a50>-modified = 'U' OR ls_sf-has_u = abap_true.
+            lv_fld_mod = 'U'.
+            IF <ls_a50>-modified <> 'U'.
+              <ls_a50>-modified = 'U'.
+              <ls_a50>-neu      = COND #( WHEN <ls_a50>-neu IS NOT INITIAL
+                                          THEN <ls_a50>-neu ELSE 'O' ).
+              cv_mod1250        = abap_true.
+            ENDIF.
+          ELSEIF ls_sf-overrode_s = abap_true.
+            lv_fld_mod = 'M'.
+            IF <ls_a50>-modified <> 'M'.
+              <ls_a50>-modified = 'M'.
+              <ls_a50>-neu      = COND #( WHEN <ls_a50>-neu IS NOT INITIAL
+                                          THEN <ls_a50>-neu ELSE 'O' ).
+              cv_mod1250        = abap_true.
+            ENDIF.
+          ELSE.
+            lv_fld_mod = 'G'.
+            IF <ls_a50>-modified = 'S'.
+              <ls_a50>-modified = 'G'.
+              <ls_a50>-neu      = COND #( WHEN <ls_a50>-neu IS NOT INITIAL
+                                          THEN <ls_a50>-neu ELSE 'O' ).
+              cv_mod1250        = abap_true.
+            ENDIF.
+          ENDIF.
+          EXIT.
+        ENDLOOP.
+
+        DELETE ct_pt1251 WHERE object = iv_object AND auth = ls_inst-auth
+                           AND field = ls_sf-field
+                           AND deleted = space AND copied <> 'I'.
+        IF ls_sf-vals IS INITIAL.
+          ls_new_51 = ls_tmpl.
+          CLEAR: ls_new_51-low, ls_new_51-high.
+          ls_new_51-modified = lv_fld_mod.
+          ls_new_51-neu      = COND #( WHEN ls_tmpl-neu IS NOT INITIAL THEN ls_tmpl-neu ELSE 'O' ).
+          APPEND ls_new_51 TO ct_pt1251.
+        ELSE.
+          LOOP AT ls_sf-vals INTO DATA(ls_sv).
+            ls_new_51 = ls_tmpl.
+            ls_new_51-low      = ls_sv-low.
+            ls_new_51-high     = ls_sv-high.
+            ls_new_51-modified = lv_fld_mod.
+            READ TABLE lt_orig_rows INTO DATA(ls_ov_match)
+              WITH KEY low = ls_sv-low high = ls_sv-high.
+            IF sy-subrc = 0 AND ls_ov_match-neu IS NOT INITIAL.
+              ls_new_51-neu = ls_ov_match-neu.
+            ELSE.
+              ls_new_51-neu = COND #( WHEN ls_tmpl-neu IS NOT INITIAL THEN ls_tmpl-neu ELSE 'O' ).
+            ENDIF.
+            APPEND ls_new_51 TO ct_pt1251.
+          ENDLOOP.
+        ENDIF.
+
+        CLEAR: lv_old_txt, lv_new_txt.
+        LOOP AT ls_sf-orig_vals INTO DATA(ls_od).
+          lv_one_txt = COND #( WHEN ls_od-high IS NOT INITIAL
+                               THEN |{ ls_od-low }-{ ls_od-high }|
+                               ELSE |{ ls_od-low }| ).
+          lv_old_txt = COND #( WHEN lv_old_txt IS INITIAL THEN lv_one_txt
+                               ELSE |{ lv_old_txt },{ lv_one_txt }| ).
+        ENDLOOP.
+        IF lv_old_txt IS INITIAL.
+          lv_old_txt = '(open)'.
+        ENDIF.
+        LOOP AT ls_sf-vals INTO DATA(ls_nd).
+          lv_one_txt = COND #( WHEN ls_nd-high IS NOT INITIAL
+                               THEN |{ ls_nd-low }-{ ls_nd-high }|
+                               ELSE |{ ls_nd-low }| ).
+          lv_new_txt = COND #( WHEN lv_new_txt IS INITIAL THEN lv_one_txt
+                               ELSE |{ lv_new_txt },{ lv_one_txt }| ).
+        ENDLOOP.
+        IF strlen( cv_inst_det ) < 400.
+          DATA(lv_ch_note) = |{ iv_object }/{ ls_inst-auth } { ls_sf-field }: { lv_old_txt } -> { lv_new_txt }|.
+          cv_inst_det = COND #( WHEN cv_inst_det IS INITIAL THEN lv_ch_note
+                                ELSE |{ cv_inst_det }; { lv_ch_note }| ).
+        ENDIF.
+
+        IF line_exists( it_csv_flds[ field = ls_sf-field ] ).
+          READ TABLE lt_upd_flds WITH KEY field = ls_sf-field TRANSPORTING NO FIELDS.
+          IF sy-subrc <> 0.
+            READ TABLE ls_sf-vals INTO DATA(ls_sv1) INDEX 1.
+            lv_first_disp = COND #( WHEN ls_sv1-high IS NOT INITIAL
+                                    THEN |{ ls_sv1-low }-{ ls_sv1-high }|
+                                    ELSE |{ ls_sv1-low }| ).
+            APPEND VALUE ty_upd_fld_disp( field = ls_sf-field disp_val = lv_first_disp )
+              TO lt_upd_flds.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+  ENDLOOP.
+
+  LOOP AT lt_upd_flds INTO DATA(ls_uf).
+    cv_upd_cnt = cv_upd_cnt + 1.
+    IF cv_upd_det IS INITIAL.
+      cv_upd_det = |{ iv_object }-{ ls_uf-field }={ ls_uf-disp_val }|.
+    ELSEIF strlen( cv_upd_det ) < 150.
+      cv_upd_det = |{ cv_upd_det }, { iv_object }-{ ls_uf-field }={ ls_uf-disp_val }|.
+    ENDIF.
+  ENDLOOP.
+
+  IF lt_upd_flds IS INITIAL AND lv_obj_cons_cnt = 0 AND iv_cov_note IS NOT INITIAL.
+    cv_cov_det = COND #( WHEN cv_cov_det IS INITIAL THEN iv_cov_note
+                         WHEN strlen( cv_cov_det ) < 200 THEN |{ cv_cov_det }; { iv_cov_note }|
+                         ELSE cv_cov_det ).
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form process_object_auto_group
+*&---------------------------------------------------------------------*
+* Combines CSV values (with blank col 5) and existing role instances,
+* protects concrete SU24 ('S') instances when open/non-SU24 exist, runs
+* lossless consolidation, verifies SAP authority, and applies updates.
+*&---------------------------------------------------------------------*
+FORM process_object_auto_group USING    iv_role        TYPE agr_name
+                                        iv_object      TYPE xuobject
+                                        it_distinct_of TYPE ty_t_obj_fld
+                               CHANGING ct_pt1250      TYPE ty_t_pt1250
+                                        ct_pt1251      TYPE ty_t_pt1251
+                                        cv_mod1250     TYPE abap_bool
+                                        cv_upd_cnt     TYPE i
+                                        cv_upd_det     TYPE string
+                                        cv_skip_cnt    TYPE i
+                                        cv_skip_det    TYPE string
+                                        cv_cons_cnt    TYPE i
+                                        cv_cons_det    TYPE string
+                                        cv_prot_det    TYPE string
+                                        cv_inst_det    TYPE string
+                                        cv_cov_det     TYPE string
+                                        cv_abort       TYPE abap_bool
+                                        cv_msg         TYPE string.
+  DATA: lt_insts       TYPE ty_t_obj_inst,
+        lt_csv_flds    TYPE ty_t_csv_fld_vals,
+        lt_exp         TYPE ty_t_role_auth,
+        ls_csv_f       TYPE ty_csv_fld_vals,
+        ls_cand        TYPE ty_obj_inst,
+        lv_has_fld     TYPE abap_bool,
+        lv_has_nonsu24 TYPE abap_bool,
+        lv_all_su24    TYPE abap_bool,
+        lv_eq          TYPE abap_bool,
+        lv_cov         TYPE abap_bool,
+        lv_obj_cov     TYPE abap_bool,
+        lv_obj_cov_n   TYPE string,
+        lv_best_match  TYPE i,
+        lv_match_cnt   TYPE i,
+        lv_best_idx    TYPE i,
+        lv_all_cov     TYPE abap_bool,
+        lv_is_elev_act TYPE abap_bool,
+        lv_has_safe    TYPE abap_bool,
+        lv_has_star    TYPE abap_bool.
+
+  CLEAR: cv_abort, cv_msg.
+
+  PERFORM load_object_instances USING iv_object ct_pt1250 ct_pt1251 CHANGING lt_insts.
+
+  " 1. Validate/collect non-org CSV fields present in at least one active instance
+  LOOP AT it_distinct_of INTO DATA(ls_dof1)
+    WHERE object = iv_object AND auth IS INITIAL.
+    IF line_exists( gt_usorg_map[ field = ls_dof1-field ] ).
+      cv_skip_cnt = cv_skip_cnt + 1.
+      IF cv_skip_det IS INITIAL.
+        cv_skip_det = |{ ls_dof1-object }-{ ls_dof1-field }(OrgLvl)|.
+      ELSEIF strlen( cv_skip_det ) < 150.
+        cv_skip_det = |{ cv_skip_det }, { ls_dof1-object }-{ ls_dof1-field }(OrgLvl)|.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    lv_has_fld = abap_false.
+    LOOP AT lt_insts INTO DATA(ls_i_chk).
+      IF line_exists( ls_i_chk-fields[ field = ls_dof1-field ] ).
+        lv_has_fld = abap_true.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+    IF lv_has_fld = abap_false.
+      cv_skip_cnt = cv_skip_cnt + 1.
+      IF cv_skip_det IS INITIAL.
+        cv_skip_det = |{ ls_dof1-object }-{ ls_dof1-field }|.
+      ELSEIF strlen( cv_skip_det ) < 150.
+        cv_skip_det = |{ cv_skip_det }, { ls_dof1-object }-{ ls_dof1-field }|.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
+    PERFORM expand_csv_field_vals USING    iv_role iv_object ls_dof1-field space
+                                  CHANGING lt_exp cv_skip_cnt cv_skip_det.
+    IF lt_exp IS INITIAL.
+      CONTINUE.
+    ENDIF.
+
+    CLEAR ls_csv_f.
+    ls_csv_f-field = ls_dof1-field.
+    LOOP AT lt_exp INTO DATA(ls_e).
+      READ TABLE ls_csv_f-vals WITH KEY low = ls_e-val_low high = ls_e-val_high
+        TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_val_pair( low = ls_e-val_low high = ls_e-val_high ) TO ls_csv_f-vals.
+      ENDIF.
+    ENDLOOP.
+    PERFORM simplify_field_vals CHANGING ls_csv_f-vals.
+    APPEND ls_csv_f TO lt_csv_flds.
+  ENDLOOP.
+
+  IF lt_csv_flds IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  " 2. Combine CSV values into active instances (Sync vs Append, protecting concrete SU24)
+  IF rb_sync = abap_true.
+    lv_has_nonsu24 = abap_false.
+    LOOP AT lt_insts INTO DATA(ls_chk_s).
+      lv_all_su24 = abap_true.
+      LOOP AT lt_csv_flds INTO DATA(ls_cf_s).
+        READ TABLE ls_chk_s-fields INTO DATA(ls_sf_s) WITH KEY field = ls_cf_s-field.
+        IF sy-subrc = 0 AND ls_sf_s-is_su24 = abap_false.
+          lv_all_su24 = abap_false.
           EXIT.
         ENDIF.
       ENDLOOP.
-      " Sync: value sets must be identical (no extra existing values)
-      IF lv_all = abap_true AND rb_sync = abap_true.
-        LOOP AT it_pt1251 INTO DATA(ls_rev)
-          WHERE object = iv_object AND auth = lv_ci AND field = lv_cf
-            AND deleted = space AND copied <> 'I'
-            AND ( low IS NOT INITIAL OR high IS NOT INITIAL ).
-          IF NOT line_exists( lt_grp[ field = lv_cf val_low = ls_rev-low val_high = ls_rev-high ] ).
-            lv_all = abap_false.
+      IF lv_all_su24 = abap_false.
+        lv_has_nonsu24 = abap_true.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+
+    LOOP AT lt_insts ASSIGNING FIELD-SYMBOL(<ls_inst_sy>).
+      lv_all_su24 = abap_true.
+      LOOP AT lt_csv_flds INTO DATA(ls_cf_sy).
+        READ TABLE <ls_inst_sy>-fields INTO DATA(ls_sf_sy) WITH KEY field = ls_cf_sy-field.
+        IF sy-subrc = 0 AND ls_sf_sy-is_su24 = abap_false.
+          lv_all_su24 = abap_false.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+      IF lv_has_nonsu24 = abap_true AND lv_all_su24 = abap_true.
+        IF strlen( cv_prot_det ) < 200.
+          DATA(lv_prot_one) = |{ iv_object }/{ <ls_inst_sy>-auth }|.
+          cv_prot_det = COND #( WHEN cv_prot_det IS INITIAL THEN lv_prot_one
+                                ELSE |{ cv_prot_det }; { lv_prot_one }| ).
+        ENDIF.
+        CONTINUE.
+      ENDIF.
+
+      LOOP AT lt_csv_flds INTO DATA(ls_cf_w).
+        READ TABLE <ls_inst_sy>-fields ASSIGNING FIELD-SYMBOL(<ls_tf_sy>)
+          WITH KEY field = ls_cf_w-field.
+        IF sy-subrc = 0.
+          PERFORM field_vals_equal USING <ls_tf_sy>-vals ls_cf_w-vals CHANGING lv_eq.
+          IF lv_eq = abap_false.
+            <ls_tf_sy>-vals    = ls_cf_w-vals.
+            <ls_tf_sy>-changed = abap_true.
+            <ls_inst_sy>-touched = abap_true.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+
+  ELSE.
+    IF lines( lt_csv_flds ) >= 2.
+      " Multi-field Append: skip if any existing active instance already covers every CSV field;
+      " otherwise create a new candidate and let consolidation merge it if 1-field-adjacent.
+      lv_obj_cov = abap_false.
+      LOOP AT lt_insts INTO DATA(ls_ex_chk).
+        lv_all_cov = abap_true.
+        LOOP AT lt_csv_flds INTO DATA(ls_cf_ex).
+          READ TABLE ls_ex_chk-fields INTO DATA(ls_sf_ex) WITH KEY field = ls_cf_ex-field.
+          IF sy-subrc <> 0.
+            lv_all_cov = abap_false.
+            EXIT.
+          ENDIF.
+          PERFORM field_vals_covers USING ls_sf_ex-vals ls_cf_ex-vals CHANGING lv_cov.
+          IF lv_cov = abap_false.
+            lv_all_cov = abap_false.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_all_cov = abap_true.
+          lv_obj_cov   = abap_true.
+          lv_obj_cov_n = |{ iv_object } by { ls_ex_chk-auth }|.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+
+      IF lv_obj_cov = abap_false.
+        lv_best_match = -1.
+        lv_best_idx   = 1.
+        LOOP AT lt_insts INTO DATA(ls_ex_sc).
+          DATA(lv_cur_idx) = sy-tabix.
+          lv_match_cnt = 0.
+          LOOP AT lt_csv_flds INTO DATA(ls_cf_sc).
+            READ TABLE ls_ex_sc-fields INTO DATA(ls_sf_sc) WITH KEY field = ls_cf_sc-field.
+            IF sy-subrc = 0.
+              LOOP AT ls_cf_sc-vals INTO DATA(ls_cv_sc).
+                READ TABLE ls_sf_sc-vals WITH KEY low = ls_cv_sc-low high = ls_cv_sc-high
+                  TRANSPORTING NO FIELDS.
+                IF sy-subrc = 0.
+                  lv_match_cnt = lv_match_cnt + 1.
+                ENDIF.
+              ENDLOOP.
+            ENDIF.
+          ENDLOOP.
+          IF lv_match_cnt > lv_best_match.
+            lv_best_match = lv_match_cnt.
+            lv_best_idx   = lv_cur_idx.
+          ENDIF.
+        ENDLOOP.
+
+        READ TABLE lt_insts INTO DATA(ls_base) INDEX lv_best_idx.
+        IF sy-subrc = 0.
+          ls_cand = ls_base.
+          CLEAR ls_cand-auth.
+          ls_cand-orig_mod = 'U'.
+          ls_cand-orig_neu = 'O'.
+          ls_cand-is_new   = abap_true.
+          ls_cand-soft_del = abap_false.
+          ls_cand-touched  = abap_true.
+          CLEAR ls_cand-merged_into.
+          LOOP AT ls_cand-fields ASSIGNING FIELD-SYMBOL(<ls_cf_new>).
+            CLEAR: <ls_cf_new>-orig_vals, <ls_cf_new>-is_su24, <ls_cf_new>-changed.
+            <ls_cf_new>-orig_neu = 'O'.
+            READ TABLE lt_csv_flds INTO DATA(ls_cf_rep) WITH KEY field = <ls_cf_new>-field.
+            IF sy-subrc = 0.
+              <ls_cf_new>-vals    = ls_cf_rep-vals.
+              <ls_cf_new>-changed = abap_true.
+            ENDIF.
+          ENDLOOP.
+          APPEND ls_cand TO lt_insts.
+        ENDIF.
+      ENDIF.
+
+    ELSE.
+      " Single-field Append: prefer non-SU24 instances; protect open '*' display instances on write ACTVT
+      READ TABLE lt_csv_flds INTO DATA(ls_cf1) INDEX 1.
+      lv_has_nonsu24 = abap_false.
+      LOOP AT lt_insts INTO DATA(ls_chk_a).
+        READ TABLE ls_chk_a-fields INTO DATA(ls_sf_a) WITH KEY field = ls_cf1-field.
+        IF sy-subrc = 0 AND ls_sf_a-is_su24 = abap_false.
+          lv_has_nonsu24 = abap_true.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+
+      lv_is_elev_act = abap_false.
+      IF ls_cf1-field = 'ACTVT'.
+        LOOP AT ls_cf1-vals INTO DATA(ls_ev).
+          IF ls_ev-high IS NOT INITIAL
+             OR ls_ev-low = '01' OR ls_ev-low = '02' OR ls_ev-low = '06'
+             OR ls_ev-low = '07' OR ls_ev-low = '10' OR ls_ev-low = '16'
+             OR ls_ev-low = '21' OR ls_ev-low = '23' OR ls_ev-low = '43'
+             OR ls_ev-low = '60' OR ls_ev-low = '65' OR ls_ev-low = '70'
+             OR ls_ev-low = '85' OR ls_ev-low = '*'.
+            lv_is_elev_act = abap_true.
             EXIT.
           ENDIF.
         ENDLOOP.
       ENDIF.
-      IF lv_all = abap_false.
-        EXIT.
+
+      lv_has_safe = abap_false.
+      IF lv_is_elev_act = abap_true.
+        LOOP AT lt_insts INTO DATA(ls_safe_chk).
+          READ TABLE ls_safe_chk-fields INTO DATA(ls_sf_sf) WITH KEY field = ls_cf1-field.
+          IF sy-subrc <> 0.
+            CONTINUE.
+          ENDIF.
+          IF lv_has_nonsu24 = abap_true AND ls_sf_sf-is_su24 = abap_true.
+            CONTINUE.
+          ENDIF.
+          lv_has_star = abap_false.
+          LOOP AT ls_safe_chk-fields INTO DATA(ls_os_chk) WHERE field <> 'ACTVT'.
+            IF line_exists( gt_usorg_map[ field = ls_os_chk-field ] ).
+              CONTINUE.
+            ENDIF.
+            IF line_exists( ls_os_chk-vals[ low = '*' high = space ] ).
+              lv_has_star = abap_true.
+              EXIT.
+            ENDIF.
+          ENDLOOP.
+          IF lv_has_star = abap_false.
+            lv_has_safe = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
       ENDIF.
-    ENDLOOP.
-    IF lv_all = abap_true.
-      ev_state = 'C'.
-      ev_note  = |{ iv_object } by { lv_ci }|.
-      RETURN.
-    ENDIF.
-  ENDLOOP.
 
-  " 3. Score each instance by exact CSV value matches across all group fields
-  LOOP AT lt_inst INTO DATA(lv_si).
-    DATA(lv_score) = 0.
-    LOOP AT lt_grp INTO DATA(ls_gs).
-      LOOP AT it_pt1251 TRANSPORTING NO FIELDS
-        WHERE object = iv_object AND auth = lv_si AND field = ls_gs-field
-          AND deleted = space AND copied <> 'I'
-          AND low = ls_gs-val_low AND high = ls_gs-val_high.
-        lv_score = lv_score + 1.
-        EXIT.
+      LOOP AT lt_insts ASSIGNING FIELD-SYMBOL(<ls_inst_ap>).
+        READ TABLE <ls_inst_ap>-fields ASSIGNING FIELD-SYMBOL(<ls_tf_ap>)
+          WITH KEY field = ls_cf1-field.
+        IF sy-subrc <> 0.
+          CONTINUE.
+        ENDIF.
+        IF lv_has_nonsu24 = abap_true AND <ls_tf_ap>-is_su24 = abap_true.
+          IF strlen( cv_prot_det ) < 200.
+            DATA(lv_prot_ap) = |{ iv_object }/{ <ls_inst_ap>-auth }|.
+            cv_prot_det = COND #( WHEN cv_prot_det IS INITIAL THEN lv_prot_ap
+                                  ELSE |{ cv_prot_det }; { lv_prot_ap }| ).
+          ENDIF.
+          CONTINUE.
+        ENDIF.
+        IF lv_is_elev_act = abap_true AND lv_has_safe = abap_true.
+          lv_has_star = abap_false.
+          LOOP AT <ls_inst_ap>-fields INTO DATA(ls_os2) WHERE field <> 'ACTVT'.
+            IF line_exists( gt_usorg_map[ field = ls_os2-field ] ).
+              CONTINUE.
+            ENDIF.
+            IF line_exists( ls_os2-vals[ low = '*' high = space ] ).
+              lv_has_star = abap_true.
+              EXIT.
+            ENDIF.
+          ENDLOOP.
+          IF lv_has_star = abap_true.
+            CONTINUE.
+          ENDIF.
+        ENDIF.
+
+        PERFORM field_vals_covers USING <ls_tf_ap>-vals ls_cf1-vals CHANGING lv_cov.
+        IF lv_cov = abap_true.
+          IF lv_obj_cov_n IS INITIAL.
+            lv_obj_cov_n = |{ iv_object } by { <ls_inst_ap>-auth }|.
+          ENDIF.
+          CONTINUE.
+        ENDIF.
+
+        LOOP AT ls_cf1-vals INTO DATA(ls_av).
+          APPEND ls_av TO <ls_tf_ap>-vals.
+        ENDLOOP.
+        PERFORM simplify_field_vals CHANGING <ls_tf_ap>-vals.
+        <ls_tf_ap>-changed    = abap_true.
+        <ls_inst_ap>-touched  = abap_true.
       ENDLOOP.
-    ENDLOOP.
-    IF lv_score > lv_best.
-      lv_best = lv_score.
-      CLEAR lt_best.
-      APPEND lv_si TO lt_best.
-    ELSEIF lv_score = lv_best.
-      APPEND lv_si TO lt_best.
     ENDIF.
-  ENDLOOP.
+  ENDIF.
 
-  DATA(lv_inst_txt) = concat_lines_of( table = lt_inst sep = `, ` ).
-  IF lv_best <= 0 OR lines( lt_best ) <> 1.
-    ev_state = 'E'.
-    ev_note  = |{ iv_object }: { lines( lt_inst ) } active instances [{ lv_inst_txt }] and the CSV values do not identify one uniquely. Add the instance (AGR_1251-AUTH) in CSV column 5. No changes made.|.
+  " 3. Run lossless consolidation (subsumption + single-field factorization)
+  PERFORM consolidate_object_instances USING iv_object CHANGING lt_insts.
+
+  " 4. Verify SAP authority before applying any net change to ct_pt1250 / ct_pt1251
+  PERFORM verify_auto_group_auth USING    iv_object lt_insts
+                                 CHANGING cv_abort cv_msg.
+  IF cv_abort = abap_true.
     RETURN.
   ENDIF.
-  DATA(lv_pick) = lt_best[ 1 ].
 
-  " 4. Widening guard: a new write activity on an instance that has another field open with '*'
-  "    (not part of the CSV group) would grant write access to everything -> require explicit column 5.
-  DATA(lv_adds_write) = abap_false.
-  LOOP AT lt_grp INTO DATA(ls_ga) WHERE field = 'ACTVT'.
-    IF ls_ga-val_low = '01' OR ls_ga-val_low = '02' OR ls_ga-val_low = '06' OR ls_ga-val_low = '*'
-       OR ls_ga-val_high IS NOT INITIAL.
-      DATA(lv_has_act) = abap_false.
-      LOOP AT it_pt1251 TRANSPORTING NO FIELDS
-        WHERE object = iv_object AND auth = lv_pick AND field = 'ACTVT'
-          AND deleted = space AND copied <> 'I'
-          AND low = ls_ga-val_low AND high = ls_ga-val_high.
-        lv_has_act = abap_true.
-        EXIT.
-      ENDLOOP.
-      IF lv_has_act = abap_false.
-        lv_adds_write = abap_true.
-        EXIT.
-      ENDIF.
-    ENDIF.
-  ENDLOOP.
-  IF lv_adds_write = abap_true.
-    LOOP AT it_pt1251 INTO DATA(ls_open)
-      WHERE object = iv_object AND auth = lv_pick
-        AND deleted = space AND copied <> 'I'
-        AND field <> 'ACTVT' AND low = '*' AND high IS INITIAL.
-      IF line_exists( lt_grp_flds[ table_line = ls_open-field ] ).
-        CONTINUE.
-      ENDIF.
-      ev_state = 'E'.
-      ev_note  = |{ iv_object }: auto-selected instance { lv_pick } has { ls_open-field } = '*'; adding a write activity there would widen access. Confirm by putting { lv_pick } in CSV column 5. No changes made.|.
-      RETURN.
-    ENDLOOP.
-  ENDIF.
-
-  ev_state = 'S'.
-  APPEND lv_pick TO et_sel.
+  " 5. Commit net changes into ct_pt1250 / ct_pt1251 & report statistics
+  PERFORM apply_auto_group_changes USING    iv_object lt_insts lt_csv_flds lv_obj_cov_n
+                                   CHANGING ct_pt1250 ct_pt1251 cv_mod1250
+                                            cv_upd_cnt cv_upd_det
+                                            cv_cons_cnt cv_cons_det
+                                            cv_inst_det cv_cov_det
+                                            cv_abort cv_msg.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
