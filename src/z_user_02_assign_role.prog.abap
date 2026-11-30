@@ -773,12 +773,15 @@ FORM process_assignments.
 
     " 3. Roles to Keep (deduplicated; preserves existing covering periods and future renewals)
     IF rb_sync = abap_true.
-      " In Sync mode: keep roles present in both SAP (covering [p_from, p_to] OR disjoint future > p_to) and CSV
+      " In Sync mode: keep roles present in both SAP and CSV whose period covers [p_from, p_to],
+      " is a disjoint future renewal (> p_to), or is still valid today/in the future (to_dat >= sy-datum).
+      " Never drop a current/future period of a role that is still listed in the CSV.
       LOOP AT lt_existing_roles INTO DATA(ls_exist_keep).
         READ TABLE lt_valid_roles TRANSPORTING NO FIELDS
           WITH KEY table_line = ls_exist_keep-agr_name.
         IF sy-subrc = 0 AND ( ( ls_exist_keep-from_dat <= p_from AND ls_exist_keep-to_dat >= p_to )
-                              OR ls_exist_keep-from_dat > p_to ).
+                              OR ls_exist_keep-from_dat > p_to
+                              OR ls_exist_keep-to_dat >= sy-datum ).
           READ TABLE lt_roles_keep TRANSPORTING NO FIELDS
             WITH KEY table_line = ls_exist_keep-agr_name.
           IF sy-subrc <> 0.
@@ -802,14 +805,17 @@ FORM process_assignments.
     ENDIF.
 
     " Build target lt_actgroups table for standard BAPI
-    " CRITICAL: Always preserve original (from_dat, to_dat) of existing covering periods and
-    " future renewals so pre-approved future validity periods are never wiped in Sync!
+    " CRITICAL: Always preserve original (from_dat, to_dat) of existing covering periods,
+    " future renewals AND any period still valid today (to_dat >= sy-datum) for roles listed in
+    " the CSV, so current access is never cut when [p_from, p_to] only partially overlaps it.
+    " BAPI_USER_ACTGROUPS_ASSIGN replaces the full list: any period not appended here is deleted.
     IF rb_sync = abap_true.
       LOOP AT lt_existing_roles INTO DATA(ls_sync_row).
         READ TABLE lt_valid_roles TRANSPORTING NO FIELDS
           WITH KEY table_line = ls_sync_row-agr_name.
         IF sy-subrc = 0 AND ( ( ls_sync_row-from_dat <= p_from AND ls_sync_row-to_dat >= p_to )
-                              OR ls_sync_row-from_dat > p_to ).
+                              OR ls_sync_row-from_dat > p_to
+                              OR ls_sync_row-to_dat >= sy-datum ).
           CLEAR ls_actgroup.
           ls_actgroup-agr_name = ls_sync_row-agr_name.
           ls_actgroup-from_dat = ls_sync_row-from_dat.

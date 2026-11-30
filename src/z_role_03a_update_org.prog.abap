@@ -853,7 +853,8 @@ FORM process_org_update.
 
   LOOP AT gt_roles INTO DATA(ls_role).
     DATA: lv_heal_read_err TYPE string,
-          lv_widened_vars  TYPE string.
+          lv_widened_vars  TYPE string,
+          lv_kept_heal     TYPE string.
     CLEAR: ls_res, lt_curr_1252, lt_parent_1252, lt_auth_vars, lt_all_vars,
            lt_pt1252, lt_pt1251_fix, lt_pt1250_fix, lt_bapiret,
            lv_agr_chk, lv_parent_chk, lv_auth_ok, lv_auth_msg,
@@ -861,7 +862,7 @@ FORM process_org_update.
            lv_par_healed, lv_par_err, lv_skip_cnt, lv_file_upd_cnt,
            lv_rst_cnt, lv_keep_cnt, lv_any_1252_chg, lv_detail,
            lv_enq_ok, lv_save_err, lv_gen_subrc, lv_gen_err, lv_chk_color, lv_chk_msg,
-           lv_heal_read_err, lv_widened_vars.
+           lv_heal_read_err, lv_widened_vars, lv_kept_heal.
 
     ls_res-agr_name      = ls_role-agr_name.
     ls_res-orgs_file_cnt = ls_role-org_cnt.
@@ -1249,6 +1250,17 @@ FORM process_org_update.
           ENDIF.
         ENDLOOP.
 
+      ELSEIF lt_curr_maint IS INITIAL
+         AND line_exists( lt_replaced_vals1[ varbl = lv_varbl ] ).
+        " Heal-safe rule (both modes): the variable is unlisted in CSV and empty in AGR_1252, but the
+        " heal just replaced concrete AGR_1251 values (e.g. BUKRS = '1000') with $VARBL. Carry those
+        " concrete values into AGR_1252 so effective access is preserved instead of widening to '*'.
+        LOOP AT lt_replaced_vals1 INTO DATA(ls_rep_keep1) WHERE varbl = lv_varbl.
+          APPEND VALUE pt1252( varbl = lv_varbl low = ls_rep_keep1-low high = ls_rep_keep1-high ) TO lt_var_target.
+        ENDLOOP.
+        lv_kept_heal = COND #( WHEN lv_kept_heal IS INITIAL THEN |{ lv_varbl }|
+                               ELSE |{ lv_kept_heal }, { lv_varbl }| ).
+
       ELSEIF rb_sync = abap_true.
         " Two-Way Sync Mode: unlisted -> '*' on Derived/Standalone (if p_astnon & non-critical), else parent/space or '-1' on Master
         IF p_astnon = abap_true AND lv_allow_org_star = abap_true AND lv_is_crit1 = abap_false.
@@ -1433,6 +1445,9 @@ FORM process_org_update.
         IF lv_fix_1251 = abap_true OR lv_fix_1250 = abap_true.
           ls_res-message = |{ ls_res-message } Will heal { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) to Standard.|.
         ENDIF.
+        IF lv_kept_heal IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal }] will keep their former concrete AGR_1251 values in AGR_1252 (not '*').|.
+        ENDIF.
         IF lv_widened_vars IS NOT INITIAL.
           ls_res-status  = gc_status_warn.
           ls_res-message = |{ ls_res-message } Caution: Unlisted restricted org(s) [{ lv_widened_vars }] would reset to '*' (use Append Only to keep existing).|.
@@ -1557,6 +1572,9 @@ FORM process_org_update.
         IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL.
           IF lv_fix_1251 = abap_true OR lv_fix_1250 = abap_true.
             ls_res-message = |{ ls_res-message } Healed { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) to Standard.|.
+          ENDIF.
+          IF lv_kept_heal IS NOT INITIAL.
+            ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal }] kept former concrete values in AGR_1252.|.
           ENDIF.
           IF lv_widened_vars IS NOT INITIAL.
             IF ls_res-status = gc_status_ok.
@@ -1931,6 +1949,18 @@ FORM process_repair_only.
       ENDLOOP.
 
       DATA(lv_is_crit2) = xsdbool( lv_avar = '$RFC_SYSID' OR lv_avar = '$RFC_CLIENT' OR lv_avar = '$RFC_USER' ).
+      IF lv_has_maint_row = abap_false
+         AND line_exists( lt_replaced_vals2[ varbl = lv_avar ] ).
+        " Heal-safe rule: no maintained AGR_1252 value, but the heal just replaced concrete AGR_1251
+        " values with $VARBL -> carry those concrete values into AGR_1252 instead of '*' / '-1' / space,
+        " so the role's effective access is preserved (S_USER_VAL verified below for replaced values).
+        DELETE lt_pt1252 WHERE varbl = lv_avar.
+        LOOP AT lt_replaced_vals2 INTO DATA(ls_rep_keep2) WHERE varbl = lv_avar.
+          APPEND VALUE pt1252( varbl = lv_avar low = ls_rep_keep2-low high = ls_rep_keep2-high ) TO lt_pt1252.
+        ENDLOOP.
+        lv_fix_1252 = abap_true.
+        CONTINUE.
+      ENDIF.
       IF lv_has_any_row = abap_false.
         " Missing in AGR_1252: Master -> '-1', Derived/Standalone -> '*' (if p_astnon & non-critical) else space
         DATA(lv_new_def) = COND agval(

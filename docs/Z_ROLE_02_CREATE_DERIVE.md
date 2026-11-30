@@ -42,6 +42,7 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
 3. **Strict Org Level & Variable Binding Safeguard**: When inheriting authorizations from the Master Role or updating existing derived roles, all existing maintained Organizational Levels in `AGR_1252` are strictly safeguarded and preserved. In `AGR_1251`, rebindable Org Level fields are restored to their dynamic variable pointers (`$VARBL`, `MODIFIED = 'S'`, `NEU = 'O'`) while concrete decoupled `'G'/'M'/'U'` overrides and Manual (`'U'`) headers are strictly preserved.
 4. **Open Auths/Orgs Auto-Fill (`p_star = 'X'`) & Optional `'-1'` Override (`p_orgdef`)**: By default, `p_star = 'X'` and `p_orgdef = ' '` — all open non-org authorizations and remaining unmaintained Org Levels default to `'*'` (after SAP standard `S_USER_VAL` `OBJECT = '$ORGVALUE$'` `'*'` checks, excluding critical `$RFC_*` variables) so Derived Roles immediately compile **100% GREEN**. If `p_orgdef = 'X'` is explicitly checked, unmaintained Org Levels default to `'-1'` instead.
 5. **Idempotent Synchronization (`p_upd = 'X'`)**: Re-synchronizes auths from master roles when templates are updated without corrupting child organizational data or variable bindings.
+   - **Standalone Conversion Guard (`p_conv`)**: if the target role already exists as a standalone single role, the row is rejected unless `p_conv = 'X'`, because derivation would replace its menu and authorizations. Simulation flags an allowed conversion as `WARN` (`CONVERSION`), and a change of master as `WARN` (`REPARENT`, naming the old master).
 6. **Two-Way Hotspot Navigation**: Clicking Derived Role or Master Role in ALV opens transaction `PFCG` directly for that role.
 
 ---
@@ -57,6 +58,7 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
 | `p_genprf` | `checkbox` | `'X'` | Automatically generate authorization profiles in dark mode |
 | `p_star` | `checkbox` | `'X'` | **Fill Open Auths/Orgs with `*`**: defaults open non-org fields (`AGR_1251`) and unmaintained Org Levels (`AGR_1252`, when `p_orgdef = ' '`) to `'*'` after `S_USER_VAL` check |
 | `p_orgdef` | `checkbox` | `Space` | Default unmaintained Org Levels to `'-1'` instead of `'*'` (preserves existing values) |
+| `p_conv` | `checkbox` | `Space` | **Allow Standalone -> Derived**: permits converting an existing standalone single role (no `PARENT_AGR`) into a derived role. Its menu and authorizations are replaced by the master's and cannot be restored. When unchecked, such rows end in `ERROR` with no changes. |
 
 ---
 

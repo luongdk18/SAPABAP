@@ -155,7 +155,8 @@ Follow this standardized 5-step procedure when blocked by an authorization failu
 ## 7. Frequently Asked Questions & Troubleshooting (FAQ)
 
 > **Q1: Why does [Add to Role] display "Role is locked (Edit mode)"?**  
-> **Answer:** The target role is currently opened in Change Mode in transaction `PFCG` by another administrator or your own user. Exit edit mode in `PFCG` (enter `/n`), return to `ZAT`, and re-click `[Add to Role]`.
+> **Answer:** The target role is currently opened in Change Mode in transaction `PFCG` by another administrator or your own user. Exit edit mode in `PFCG` (enter `/n`), return to `ZAT`, and re-click `[Add to Role]`.  
+> Before any change is saved, ZAT checks that the Leading Role **and every derived role** can be locked. If any of them is open in `PFCG`, nothing is changed and the status bar lists the locked roles. If a derived role still fails later (missing authorization, save or profile-generation error), the final message lists it as `Derived role(s) NOT updated: <role> (<reason>)`; fix the cause and re-run for that role.
 
 > **Q2: Why is the newly added transaction not visible in the SAP Easy Access tree?**  
 > **Answer:** ZAT successfully injects the TCode into the Leading Role menu and propagates `S_TCODE` authorization. To refresh the visual SAP Easy Access tree on the initial screen, simply type `/n` or start the transaction directly from the Command Field.

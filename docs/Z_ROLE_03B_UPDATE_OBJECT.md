@@ -11,7 +11,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 ## 📌 Workflow
 
 ```
-[ Input CSV: Role Name, Object-Field (OBJECT-FIELD), Value-Low, Value-High ]
+[ Input CSV: Role Name, Object-Field (OBJECT-FIELD), Value-Low, Value-High, Auth Instance (optional) ]
             │
             ▼  Upload via GUI_UPLOAD (UTF-8)
 [ Validate Role Existence in AGR_DEFINE ]
@@ -25,6 +25,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
     ├─► If FIELD does NOT exist in Object ─► SKIP
     │
     └─► If OBJECT & FIELD Exist in Role:
+          ├─► Resolve target instance (AUTH): CSV col 5 / covered / best exact match / ERROR if ambiguous
           ├─► Compare current value via PRGN_1251_READ_FIELD_VALUES
           ├─► Save updated LOW / HIGH & node status via PRGN_1251_SAVE_FIELD_VALUES, PRGN_1250_SAVE_AUTH_DATA & PRGN_UPDATE_DATABASE
           ├─► Set Role Timestamp (PRGN_SET_ACTGROUP_TIMESTAMP)
@@ -49,17 +50,26 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 2. **Two-Way Synchronization vs. Append Mode (`rb_sync` / `rb_app`)**:
    - **Synchronize (`rb_sync = 'X'`, Default)**: Replaces existing values of the target `OBJECT-FIELD` with the exact list from the CSV.
    - **Append Only (`rb_app = 'X'`)**: Keeps existing values and appends only missing values from the CSV.
-3. **Dual-Value Support (Low & High Values)**:
-   - Standard 4-column CSV format: `Role,object-field,value-low,value-high`.
+3. **Authorization Instance Resolution (multiple instances of one object)**:
+   - Optional **5th CSV column `auth`** (`AGR_1251-AUTH`, e.g. `T-XX12345600`) targets exactly that instance. An unknown or inactive instance makes the role `ERROR` with no changes.
+   - Without column 5, all non-org rows of the same object in a role form one group, and the instance is chosen as follows (using the role data as read before any change):
+     1. **Zero or one active instance**: applied as before.
+     2. **Already covered**: if one instance already grants every group value (Append: exact value, `'*'`, range or pattern such as `Z*`; Sync: identical value set), nothing changes and the result shows `Already covered: <OBJECT> by <AUTH>`.
+     3. **Best exact match**: otherwise the instance with the most exact value matches across the group's fields is updated. Example: instances A (`ACTVT=03`, `DICBERCLS=*`) and B (`ACTVT=03`, `DICBERCLS=FC31`); CSV rows `S_TABU_DIS-ACTVT,02` and `S_TABU_DIS-DICBERCLS,FC31` select B only.
+     4. **Ambiguous**: a tie or no exact match on several instances makes the role `ERROR` with no changes; add column 5.
+     5. **Widening guard**: if the auto-selected instance would get a new write activity (`01`, `02`, `06`, `*` or a range) while another field outside the CSV group is `'*'`, the role is `ERROR` until the instance is confirmed in column 5.
+   - Simulation and real-run messages list every changed instance, e.g. `Instances: S_TABU_DIS/T-XX12345600 ACTVT: 03 -> 02,03`.
+4. **Dual-Value Support (Low & High Values)**:
+   - Standard 4-column CSV format: `Role,object-field,value-low,value-high` (optional 5th column `auth`, see item 3).
    - Accommodates single values (where `value-high` is empty) and explicit intervals/ranges (`value-low` and `value-high`).
    - Backwards compatible with 3-column CSV (`Role,object-field,value`) where `LOW - HIGH` intervals are automatically split (`:` is intentionally not split to preserve paths/URLs/times).
-4. **PFCG Consistency, SAP Authority Matrix & Audit Readiness**:
+5. **PFCG Consistency, SAP Authority Matrix & Audit Readiness**:
    - Assigns uniform field status `MODIFIED = 'G'` (**Maintained**, filling open/blank `'S'`/`'G'` fields), `'M'` (**Changed**, overriding populated `'S'`/`'M'` fields across all target rows so SAP `LSUPRNF22` preserves `AGR_1250-MODIFIED = 'M'`), or `'U'` (**Manual**, preserving `'U'` headers and field flags) and `NEU = 'O'`, updating `AGR_1250` nodes and recording timestamps via `PRGN_SET_ACTGROUP_TIMESTAMP`.
    - Enforces SAP-standard authority checks across both new added and old deleted/replaced values: `S_USER_TCD` (`TCD`) for `S_TCODE-TCD`, `S_USER_STA` (`AUTHPGMID`/`AUTHOBJTYP`/`AUTHOBJNAM`) for `S_START`, `S_USER_VAL` for all other objects, plus pre-flight `S_USER_AGR` (`64`) and `S_USER_PRO` before committing when `p_genprf = 'X'`.
-5. **Dark Profile Compilation & Open Field Fill (`p_star = 'X'`)**:
+6. **Dark Profile Compilation & Open Field Fill (`p_star = 'X'`)**:
    - Automatically compiles the authorization profile in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` so untouched open fields fill with `'*'` for **100% GREEN** profiles (even Master Roles with `'-1'` orgs compile GREEN unless `AGR_1252` contains genuinely blank rows).
    - **UP-TO-DATE Profile Recovery**: When field values already match the CSV (`UP-TO-DATE`), automatically detects non-GREEN profiles with active authorization data (`no_authorization_data <> 'X'`) in both Simulation and Live runs when `p_genprf = 'X'` and compiles them to GREEN.
-6. **Interactive ALV Grid**:
+7. **Interactive ALV Grid**:
    - Detailed status reporting showing:
      - `File Items Cnt` (`AUTH_FILE_CNT`): Total lines in CSV for this role.
      - `Updated Fields` (`AUTH_UPD_CNT`): Number of fields successfully updated.

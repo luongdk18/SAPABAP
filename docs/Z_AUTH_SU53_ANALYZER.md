@@ -72,7 +72,7 @@ Interactive dual-grid operational cockpit for SAP Security Administrators. Autom
 
 - `SUSR_USER_SU53_READ`: Reads SU53 buffer failure history.
 - `PRGN_GET_COLLECTIVE_AGR_FLAG`: Excludes Composite Roles from single-role selection.
-- `PRGN_ACTIVITY_GROUP_ENQUEUE` & `PRGN_ACTIVITY_GROUP_DEQUEUE`: Explicit role locking around menu, org, and auth persistence (released before profile generation).
+- `PRGN_ACTIVITY_GROUP_ENQUEUE` & `PRGN_ACTIVITY_GROUP_DEQUEUE`: Pre-flight lock check of the Leading Role and all derived roles right after confirmation (aborts with zero DB writes if any is locked), then explicit role locking around menu, org, and auth persistence (released before profile generation). Derived roles skipped or failed during propagation are named in the final status message.
 - `PRGN_CLEAR_BUFFER`: Clears `SAPLPRGN` global buffers before saves and on rollback.
 - `PRGN_STRU_LOAD_NODES` & `PRGN_STRU_SAVE_NODES`: Reads menu hierarchy nodes and persists new TCodes nested under the first folder.
 - `PRGN_1250_READ_AUTH_DATA` & `PRGN_1250_SAVE_AUTH_DATA`: Reads and saves authorization instance headers (`AGR_1250`).

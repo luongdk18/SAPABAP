@@ -76,7 +76,8 @@ SELECTION-SCREEN BEGIN OF BLOCK b_opt WITH FRAME TITLE b_tit2.
               p_adjust TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_star   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
-              p_orgdef TYPE abap_bool AS CHECKBOX.
+              p_orgdef TYPE abap_bool AS CHECKBOX,
+              p_conv   TYPE abap_bool AS CHECKBOX.
 SELECTION-SCREEN END OF BLOCK b_opt.
 
 *----------------------------------------------------------------------*
@@ -93,6 +94,7 @@ INITIALIZATION.
   %_p_genprf_%_app_%-text = 'Auto-Generate Auth Profiles'.
   %_p_star_%_app_%-text   = 'Fill Open Auths/Orgs with "*"'.
   %_p_orgdef_%_app_%-text = 'Default Org Levels to "-1"'.
+  %_p_conv_%_app_%-text   = 'Allow Standalone -> Derived'.
 
 AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
   PERFORM f4_file_open CHANGING p_file.
@@ -637,6 +639,21 @@ FORM process_role_derivation.
       lv_exists = abap_false.
     ENDIF.
 
+    " Guard: an existing STANDALONE single role (no parent) must never be silently converted into a
+    " derived role. PRGN_RFC_CREATE_DERIVATION (adjust_auths = 'X') replaces its menu and all
+    " AGR_1250/AGR_1251 data with the master's, which cannot be restored. Requires explicit p_conv.
+    IF lv_exists = abap_true AND p_upd = abap_true AND lv_curr_par IS INITIAL AND p_conv = abap_false.
+      ls_res-status  = gc_status_err.
+      ls_res-action  = 'ERROR'.
+      ls_res-message = |'{ ls_drv-derived_role }' is an existing standalone single role. |
+        && |Converting it to a derived role of '{ ls_drv-master_role }' would replace its menu |
+        && |and authorizations. Check the CSV, or enable 'Allow Standalone -> Derived' (p_conv) to proceed.|.
+      SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
+        WHERE agr_name = ls_drv-derived_role.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
+
     " Exact per-role authority check (ACTVT 02 existing / 01 create)
     DATA(lv_req_actvt) = COND activ_auth(
       WHEN p_test = abap_true THEN '03'
@@ -667,6 +684,14 @@ FORM process_role_derivation.
             ELSE.
               ls_res-message = |Cannot convert standalone role '{ ls_drv-derived_role }' to derived role of '{ ls_drv-master_role }' with Adjust Authorizations disabled (would wipe menu while keeping old auths).|.
             ENDIF.
+          ELSEIF lv_curr_par IS INITIAL.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'SIMULATE'.
+            ls_res-message = |[Simulated] CONVERSION: standalone role would become derived from '{ ls_drv-master_role }'; its current menu and authorizations would be REPLACED by the master's (not recoverable).|.
+          ELSEIF lv_curr_par NE ls_drv-master_role.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'SIMULATE'.
+            ls_res-message = |[Simulated] REPARENT: derivation from old master '{ lv_curr_par }' would be deleted and rebuilt from '{ ls_drv-master_role }'; menu and authorizations would be replaced.|.
           ELSE.
             ls_res-status  = gc_status_ok.
             ls_res-action  = 'SIMULATE'.

@@ -50,6 +50,7 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
    - Compares existing role menu TCodes in `AGR_TCODES` against incoming CSV entries.
    - **Adds Missing TCodes** (`lt_tcodes_to_add`): appends new TCode nodes to the folder hierarchy.
    - **Removes Surplus TCodes** (`lt_tcodes_to_del`): prunes obsolete nodes from `AGR_SHIER` / `AGR_SHIERT`.
+   - Commits the menu change (`COMMIT WORK AND WAIT`) while the role is still locked, then releases the lock before profile generation. A later profile-generation failure therefore cannot roll back the menu; the row ends in `WARN` with the profile/org warning.
    - Merges authorizations (`rebuild_auth_data = 'M'`) to sync added/removed transaction proposals while preserving custom field restrictions.
    - Reports added and deleted transaction lists in dedicated ALV columns (`TCODES_ADD`, `TCODES_DEL`).
 

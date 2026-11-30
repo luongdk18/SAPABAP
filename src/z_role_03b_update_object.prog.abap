@@ -16,6 +16,16 @@
 *&   Col 2: Object-Field     (e.g., K_CSKS-KOSTL, F_FAGL_SEG-SEGMENT)
 *&   Col 3: Value-Low        (e.g., 00000000, 1000*, *)
 *&   Col 4: Value-High       (e.g., 00000080, optional)
+*&   Col 5: Auth Instance    (optional AGR_1251-AUTH, e.g., T-XX12345600)
+*&
+*& Instance resolution (an object can have several authorization
+*& instances in a role):
+*&   - Col 5 filled  -> update exactly that instance.
+*&   - Col 5 blank   -> rows of the same object are a group. If one
+*&     instance already covers (Append) / equals (Sync) every group
+*&     value, nothing changes. Otherwise the instance with the most
+*&     exact value matches is chosen. A tie or no match on several
+*&     instances is an ERROR for the role (no changes): add Col 5.
 *&
 *& Author: Antigravity AI (SAP Basis Engineering)
 *& Package: $TMP (Local Object) or Custom Package
@@ -30,6 +40,7 @@ TYPES: BEGIN OF ty_raw_row,
          col2 TYPE string,
          col3 TYPE string,
          col4 TYPE string,
+         col5 TYPE string,
        END OF ty_raw_row.
 
 TYPES: BEGIN OF ty_role_entry,
@@ -43,6 +54,7 @@ TYPES: BEGIN OF ty_role_auth,
          field    TYPE xufield,
          val_low  TYPE xuval,
          val_high TYPE xuval,
+         auth     TYPE xuauth,    " Optional explicit instance (CSV col 5); blank = auto-resolve
        END OF ty_role_auth,
        ty_t_pt1251    TYPE STANDARD TABLE OF pt1251,
        ty_t_role_auth TYPE STANDARD TABLE OF ty_role_auth.
@@ -50,7 +62,20 @@ TYPES: BEGIN OF ty_role_auth,
 TYPES: BEGIN OF ty_obj_fld,
          object TYPE xuobject,
          field  TYPE xufield,
+         auth   TYPE xuauth,
        END OF ty_obj_fld.
+
+" Resolved target instance(s) per (object, explicit auth) CSV group
+" state: 'A' = all instances (0/1 active instance, legacy behaviour), 'S' = selected list,
+"        'C' = already covered (no change), 'E' = ambiguous/invalid (role aborted)
+TYPES: BEGIN OF ty_grp_sel,
+         object TYPE xuobject,
+         auth   TYPE xuauth,
+         state  TYPE c LENGTH 1,
+         sel    TYPE STANDARD TABLE OF xuauth WITH DEFAULT KEY,
+         note   TYPE string,
+       END OF ty_grp_sel,
+       ty_t_grp_sel TYPE HASHED TABLE OF ty_grp_sel WITH UNIQUE KEY object auth.
 
 TYPES: BEGIN OF ty_invalid_item,
          agr_name TYPE string,
@@ -288,7 +313,7 @@ FORM read_csv_file USING iv_file TYPE localfile.
 
     CLEAR ls_raw.
     PERFORM parse_csv_line USING lv_line lv_file_delim
-                           CHANGING ls_raw-col1 ls_raw-col2 ls_raw-col3 ls_raw-col4.
+                           CHANGING ls_raw-col1 ls_raw-col2 ls_raw-col3 ls_raw-col4 ls_raw-col5.
 
     " Validate & skip header row (avoid rejecting real data like M_BEST_EKO-EKORG or Z_FI_GL_MASTER_*)
     DATA(lv_c1_up) = to_upper( ls_raw-col1 ).
@@ -375,7 +400,8 @@ FORM parse_csv_line USING    iv_line  TYPE string
                     CHANGING ev_col1  TYPE string
                              ev_col2  TYPE string
                              ev_col3  TYPE string
-                             ev_col4  TYPE string.
+                             ev_col4  TYPE string
+                             ev_col5  TYPE string.
   DATA: lt_tokens TYPE STANDARD TABLE OF string,
         lv_len    TYPE i,
         lv_in_q   TYPE abap_bool VALUE abap_false,
@@ -385,7 +411,7 @@ FORM parse_csv_line USING    iv_line  TYPE string
         lv_idx    TYPE i,
         lv_delim  TYPE c LENGTH 1.
 
-  CLEAR: ev_col1, ev_col2, ev_col3, ev_col4.
+  CLEAR: ev_col1, ev_col2, ev_col3, ev_col4, ev_col5.
 
   lv_delim = iv_delim.
   IF lv_delim IS INITIAL.
@@ -450,6 +476,10 @@ FORM parse_csv_line USING    iv_line  TYPE string
       ev_col4 = lv_trim_col4.
     ENDIF.
   ENDIF.
+  IF lines( lt_tokens ) >= 5.
+    ev_col5 = lt_tokens[ 5 ].
+    ev_col5 = to_upper( condense( ev_col5 ) ).
+  ENDIF.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
@@ -469,6 +499,8 @@ FORM aggregate_input_data.
         lv_high         TYPE xuval,
         lv_vnr_8        TYPE c LENGTH 8,
         lv_alpha_obj_10 TYPE c LENGTH 10,
+        lv_auth_str     TYPE string,
+        lv_auth_in      TYPE xuauth,
         ls_role_ent     TYPE ty_role_entry.
 
   CLEAR: gt_roles, gt_role_auths, gt_oversized_roles, gt_invalid_items.
@@ -679,14 +711,30 @@ FORM aggregate_input_data.
       CONTINUE.
     ENDIF.
 
+    " Optional explicit authorization instance (col 5, AGR_1251-AUTH, max 12 chars)
+    lv_auth_str = to_upper( condense( ls_raw-col5 ) ).
+    IF strlen( lv_auth_str ) > 12.
+      DATA(lv_auth_key) = |{ lv_obj_fld }@{ lv_auth_str }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_auth_key TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_auth_key
+          reason   = |Auth instance '{ lv_auth_str }' exceeds SAP 12-character limit for '{ lv_obj_fld }'. Skipped.|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+    lv_auth_in = lv_auth_str.
+
     lv_low  = lv_low_str.
     lv_high = lv_high_str.
 
-    " Deduplicate identical (agr_name, object, field, val_low, val_high) CSV rows
+    " Deduplicate identical (agr_name, object, field, val_low, val_high, auth) CSV rows
     DATA(lv_dup_auth) = abap_false.
     LOOP AT gt_role_auths TRANSPORTING NO FIELDS
       WHERE agr_name = lv_role AND object = lv_object AND field = lv_field
-        AND val_low = lv_low AND val_high = lv_high.
+        AND val_low = lv_low AND val_high = lv_high AND auth = lv_auth_in.
       lv_dup_auth = abap_true.
       EXIT.
     ENDLOOP.
@@ -712,6 +760,7 @@ FORM aggregate_input_data.
       field    = lv_field
       val_low  = lv_low
       val_high = lv_high
+      auth     = lv_auth_in
     ) INTO TABLE gt_role_auths.
   ENDLOOP.
 ENDFORM.
@@ -735,7 +784,10 @@ FORM process_object_update.
         lv_gen_err    TYPE string,
         lv_save_err   TYPE string,
         lv_chk_color  TYPE char10,
-        lv_chk_msg    TYPE c LENGTH 255.
+        lv_chk_msg    TYPE c LENGTH 255,
+        lt_grp_sel    TYPE ty_t_grp_sel,
+        lv_inst_det   TYPE string,
+        lv_cov_det    TYPE string.
 
   CLEAR gt_results.
 
@@ -762,7 +814,8 @@ FORM process_object_update.
     CLEAR: ls_res, lt_pt1250, lt_pt1251, lt_bapiret,
            lv_agr_chk, lv_parent_chk, lv_upd_cnt, lv_skip_cnt,
            lv_upd_det, lv_skip_det, lv_mod1250, lv_gen_subrc,
-           lv_gen_err, lv_save_err, lv_chk_color, lv_chk_msg.
+           lv_gen_err, lv_save_err, lv_chk_color, lv_chk_msg,
+           lt_grp_sel, lv_inst_det, lv_cov_det.
 
     ls_res-agr_name      = ls_role-agr_name.
     ls_res-auth_file_cnt = ls_role-item_cnt.
@@ -931,9 +984,11 @@ FORM process_object_update.
     CLEAR lt_distinct_of.
 
     LOOP AT gt_role_auths INTO DATA(ls_raw_auth) WHERE agr_name = ls_role-agr_name.
-      READ TABLE lt_distinct_of WITH KEY object = ls_raw_auth-object field = ls_raw_auth-field TRANSPORTING NO FIELDS.
+      READ TABLE lt_distinct_of WITH KEY object = ls_raw_auth-object field = ls_raw_auth-field
+                                         auth = ls_raw_auth-auth TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
-        APPEND VALUE ty_obj_fld( object = ls_raw_auth-object field = ls_raw_auth-field ) TO lt_distinct_of.
+        APPEND VALUE ty_obj_fld( object = ls_raw_auth-object field = ls_raw_auth-field
+                                 auth = ls_raw_auth-auth ) TO lt_distinct_of.
       ENDIF.
     ENDLOOP.
 
@@ -990,12 +1045,61 @@ FORM process_object_update.
         CONTINUE.
       ENDIF.
 
+      " Resolve target instance(s) once per (object, explicit auth) group, BEFORE any in-memory change
+      " to this object, so a value meant for one instance is never applied to every instance.
+      READ TABLE lt_grp_sel INTO DATA(ls_grp) WITH TABLE KEY object = ls_of-object auth = ls_of-auth.
+      IF sy-subrc <> 0.
+        CLEAR ls_grp.
+        ls_grp-object = ls_of-object.
+        ls_grp-auth   = ls_of-auth.
+        PERFORM resolve_object_instances USING    ls_role-agr_name ls_of-object ls_of-auth
+                                                  lt_pt1250 lt_pt1251
+                                         CHANGING ls_grp-state ls_grp-sel ls_grp-note.
+        INSERT ls_grp INTO TABLE lt_grp_sel.
+        IF ls_grp-state = 'C'.
+          lv_cov_det = COND #( WHEN lv_cov_det IS INITIAL THEN ls_grp-note
+                               WHEN strlen( lv_cov_det ) < 200 THEN |{ lv_cov_det }; { ls_grp-note }|
+                               ELSE lv_cov_det ).
+        ENDIF.
+      ENDIF.
+
+      CASE ls_grp-state.
+        WHEN 'E'.
+          lv_sval_abort = abap_true.
+          lv_sval_msg   = ls_grp-note.
+          EXIT.
+        WHEN 'C'.
+          CONTINUE.
+        WHEN 'S'.
+          " Keep only the resolved instance(s) that actually contain this field
+          DATA(lt_auth_all) = lt_auth_ids.
+          CLEAR lt_auth_ids.
+          LOOP AT lt_auth_all INTO DATA(lv_auth_keep).
+            IF line_exists( ls_grp-sel[ table_line = lv_auth_keep ] ).
+              APPEND lv_auth_keep TO lt_auth_ids.
+            ENDIF.
+          ENDLOOP.
+          IF lt_auth_ids IS INITIAL.
+            lv_skip_cnt = lv_skip_cnt + 1.
+            DATA(lv_sel_txt) = concat_lines_of( table = ls_grp-sel sep = `/` ).
+            IF lv_skip_det IS INITIAL.
+              lv_skip_det = |{ ls_of-object }-{ ls_of-field }(not in { lv_sel_txt })|.
+            ELSEIF strlen( lv_skip_det ) < 150.
+              lv_skip_det = |{ lv_skip_det }, { ls_of-object }-{ ls_of-field }(not in { lv_sel_txt })|.
+            ENDIF.
+            CONTINUE.
+          ENDIF.
+        WHEN OTHERS.
+          " 'A': zero/one active instance of the object -> unambiguous, legacy behaviour
+      ENDCASE.
+
       " Validate / expand ACTVT values against SAP TACTZ for this object (MEDIUM-3)
       DATA lt_obj_csv_vals TYPE STANDARD TABLE OF ty_role_auth.
       CLEAR lt_obj_csv_vals.
       IF ls_of-field = 'ACTVT' AND line_exists( gt_tactz[ brobj = ls_of-object ] ).
         LOOP AT gt_role_auths INTO DATA(ls_tz_in)
-          WHERE agr_name = ls_role-agr_name AND object = ls_of-object AND field = 'ACTVT'.
+          WHERE agr_name = ls_role-agr_name AND object = ls_of-object AND field = 'ACTVT'
+            AND auth = ls_of-auth.
           DATA(lv_tz_row_cnt) = 0.
           IF ls_tz_in-val_low = '*' AND ls_tz_in-val_high IS INITIAL.
             READ TABLE lt_obj_csv_vals WITH KEY val_low = '*' val_high = space TRANSPORTING NO FIELDS.
@@ -1070,7 +1174,8 @@ FORM process_object_update.
         ENDIF.
       ELSE.
         LOOP AT gt_role_auths INTO DATA(ls_n_in)
-          WHERE agr_name = ls_role-agr_name AND object = ls_of-object AND field = ls_of-field.
+          WHERE agr_name = ls_role-agr_name AND object = ls_of-object AND field = ls_of-field
+            AND auth = ls_of-auth.
           APPEND ls_n_in TO lt_obj_csv_vals.
         ENDLOOP.
       ENDIF.
@@ -1168,6 +1273,33 @@ FORM process_object_update.
           ENDIF.
 
           lv_any_inst_chg = abap_true.
+
+          " Per-instance change detail (shown in Simulation and Real Run results)
+          DATA: lv_old_txt TYPE string,
+                lv_new_txt TYPE string.
+          CLEAR: lv_old_txt, lv_new_txt.
+          LOOP AT lt_cur_inst INTO DATA(ls_old_d).
+            DATA(lv_old_one) = COND string( WHEN ls_old_d-high IS NOT INITIAL
+                                            THEN |{ ls_old_d-low }-{ ls_old_d-high }|
+                                            ELSE |{ ls_old_d-low }| ).
+            lv_old_txt = COND #( WHEN lv_old_txt IS INITIAL THEN lv_old_one ELSE |{ lv_old_txt },{ lv_old_one }| ).
+          ENDLOOP.
+          LOOP AT lt_target_vals INTO DATA(ls_new_d).
+            DATA(lv_new_one) = COND string( WHEN ls_new_d-val_high IS NOT INITIAL
+                                            THEN |{ ls_new_d-val_low }-{ ls_new_d-val_high }|
+                                            ELSE |{ ls_new_d-val_low }| ).
+            lv_new_txt = COND #( WHEN lv_new_txt IS INITIAL THEN lv_new_one ELSE |{ lv_new_txt },{ lv_new_one }| ).
+          ENDLOOP.
+          IF lv_old_txt IS INITIAL.
+            lv_old_txt = '(open)'.
+          ENDIF.
+          IF strlen( lv_inst_det ) < 400.
+            lv_inst_det = COND #(
+              WHEN lv_inst_det IS INITIAL
+              THEN |{ ls_of-object }/{ lv_auth_id } { ls_of-field }: { lv_old_txt } -> { lv_new_txt }|
+              ELSE |{ lv_inst_det }; { ls_of-object }/{ lv_auth_id } { ls_of-field }: { lv_old_txt } -> { lv_new_txt }| ).
+          ENDIF.
+
           READ TABLE lt_target_vals INTO DATA(ls_first_nv) INDEX 1.
           IF sy-subrc = 0 AND lv_disp_val IS INITIAL.
             lv_disp_val = COND #( WHEN ls_first_nv-val_high IS NOT INITIAL
@@ -1332,6 +1464,7 @@ FORM process_object_update.
         ls_res-message = |{ ls_res-message } { lv_skip_cnt } item(s) in CSV skipped (not in role / OrgLvl / TACTZ).|.
       ENDIF.
 
+      PERFORM append_instance_notes USING lv_inst_det lv_cov_det CHANGING ls_res-message.
       APPEND ls_res TO gt_results.
       CONTINUE.
     ENDIF.
@@ -1576,8 +1709,242 @@ FORM process_object_update.
       ENDIF.
     ENDIF.
 
+    PERFORM append_instance_notes USING lv_inst_det lv_cov_det CHANGING ls_res-message.
     APPEND ls_res TO gt_results.
   ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form append_instance_notes
+*&---------------------------------------------------------------------*
+FORM append_instance_notes USING    iv_inst_det TYPE string
+                                    iv_cov_det  TYPE string
+                           CHANGING cv_message  TYPE string.
+  IF iv_inst_det IS NOT INITIAL.
+    cv_message = |{ cv_message } Instances: { iv_inst_det }.|.
+  ENDIF.
+  IF iv_cov_det IS NOT INITIAL.
+    cv_message = |{ cv_message } Already covered: { iv_cov_det }.|.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form val_covers
+*&---------------------------------------------------------------------*
+* Does an existing instance value (iv_ilow/iv_ihigh) grant the CSV value
+* (iv_clow/iv_chigh)? Exact match, full '*', range containment, or
+* pattern match (e.g. 'Z*' covers 'ZFI01').
+*&---------------------------------------------------------------------*
+FORM val_covers USING    iv_ilow  TYPE xuval
+                         iv_ihigh TYPE xuval
+                         iv_clow  TYPE xuval
+                         iv_chigh TYPE xuval
+                CHANGING ev_cov   TYPE abap_bool.
+  ev_cov = abap_false.
+  IF iv_ilow = iv_clow AND iv_ihigh = iv_chigh.
+    ev_cov = abap_true.
+  ELSEIF iv_ilow = '*' AND iv_ihigh IS INITIAL.
+    ev_cov = abap_true.
+  ELSEIF iv_ihigh IS NOT INITIAL.
+    IF iv_clow CA '*+' OR iv_chigh CA '*+'.
+      RETURN.
+    ENDIF.
+    DATA(lv_c_hi) = COND xuval( WHEN iv_chigh IS INITIAL THEN iv_clow ELSE iv_chigh ).
+    IF iv_clow >= iv_ilow AND lv_c_hi <= iv_ihigh.
+      ev_cov = abap_true.
+    ENDIF.
+  ELSEIF iv_ilow CA '*+' AND iv_chigh IS INITIAL.
+    IF iv_clow CP iv_ilow.
+      ev_cov = abap_true.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form resolve_object_instances
+*&---------------------------------------------------------------------*
+* Decides which active (object, auth) instance(s) a CSV object group
+* targets, using the role data read BEFORE any in-memory change.
+*   ev_state 'A' : 0/1 active instance -> apply as before (unambiguous)
+*   ev_state 'S' : et_sel holds the chosen instance
+*   ev_state 'C' : an instance already covers (Append) / equals (Sync)
+*                  every CSV value of the group -> no change
+*   ev_state 'E' : ambiguous or unknown instance -> abort role (ev_note)
+*&---------------------------------------------------------------------*
+FORM resolve_object_instances USING    iv_role   TYPE agr_name
+                                       iv_object TYPE xuobject
+                                       iv_auth   TYPE xuauth
+                                       it_pt1250 TYPE STANDARD TABLE
+                                       it_pt1251 TYPE ty_t_pt1251
+                              CHANGING ev_state  TYPE c
+                                       et_sel    TYPE STANDARD TABLE
+                                       ev_note   TYPE string.
+  DATA: lt_inst     TYPE STANDARD TABLE OF xuauth,
+        lt_grp      TYPE STANDARD TABLE OF ty_role_auth,
+        lt_grp_flds TYPE STANDARD TABLE OF xufield,
+        lt_best     TYPE STANDARD TABLE OF xuauth,
+        lv_best     TYPE i VALUE -1,
+        lv_cov      TYPE abap_bool,
+        ls_h50      TYPE pt1250.
+
+  CLEAR: ev_state, et_sel, ev_note.
+
+  " Active instances (headers) of this object
+  LOOP AT it_pt1250 INTO ls_h50.
+    IF ls_h50-object = iv_object AND ls_h50-deleted = space AND ls_h50-copied <> 'I'.
+      READ TABLE lt_inst WITH KEY table_line = ls_h50-auth TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND ls_h50-auth TO lt_inst.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+
+  " 1. Explicit instance from CSV column 5
+  IF iv_auth IS NOT INITIAL.
+    IF line_exists( lt_inst[ table_line = iv_auth ] ).
+      ev_state = 'S'.
+      APPEND iv_auth TO et_sel.
+    ELSE.
+      ev_state = 'E'.
+      ev_note  = |Auth instance '{ iv_auth }' of object { iv_object } does not exist or is inactive in role '{ iv_role }'. No changes made.|.
+    ENDIF.
+    RETURN.
+  ENDIF.
+
+  IF lines( lt_inst ) <= 1.
+    ev_state = 'A'.
+    RETURN.
+  ENDIF.
+
+  " Group = all non-org CSV rows of this object without an explicit instance
+  LOOP AT gt_role_auths INTO DATA(ls_g)
+    WHERE agr_name = iv_role AND object = iv_object.
+    IF ls_g-auth IS NOT INITIAL OR line_exists( gt_usorg_map[ field = ls_g-field ] ).
+      CONTINUE.
+    ENDIF.
+    APPEND ls_g TO lt_grp.
+    READ TABLE lt_grp_flds WITH KEY table_line = ls_g-field TRANSPORTING NO FIELDS.
+    IF sy-subrc <> 0.
+      APPEND ls_g-field TO lt_grp_flds.
+    ENDIF.
+  ENDLOOP.
+  IF lt_grp IS INITIAL.
+    ev_state = 'A'.
+    RETURN.
+  ENDIF.
+
+  " 2. Coverage: one instance already grants (Append) / exactly equals (Sync) every group value
+  LOOP AT lt_inst INTO DATA(lv_ci).
+    DATA(lv_all) = abap_true.
+    LOOP AT lt_grp_flds INTO DATA(lv_cf).
+      DATA(lv_cnt_inst) = 0.
+      LOOP AT it_pt1251 TRANSPORTING NO FIELDS
+        WHERE object = iv_object AND auth = lv_ci AND field = lv_cf
+          AND deleted = space AND copied <> 'I'
+          AND ( low IS NOT INITIAL OR high IS NOT INITIAL ).
+        lv_cnt_inst = lv_cnt_inst + 1.
+      ENDLOOP.
+      DATA(lv_cnt_csv) = 0.
+      LOOP AT lt_grp INTO DATA(ls_gc) WHERE field = lv_cf.
+        lv_cnt_csv = lv_cnt_csv + 1.
+        lv_cov = abap_false.
+        LOOP AT it_pt1251 INTO DATA(ls_cv)
+          WHERE object = iv_object AND auth = lv_ci AND field = lv_cf
+            AND deleted = space AND copied <> 'I'.
+          IF rb_app = abap_true.
+            PERFORM val_covers USING ls_cv-low ls_cv-high ls_gc-val_low ls_gc-val_high CHANGING lv_cov.
+          ELSE.
+            lv_cov = xsdbool( ls_cv-low = ls_gc-val_low AND ls_cv-high = ls_gc-val_high ).
+          ENDIF.
+          IF lv_cov = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_cov = abap_false.
+          lv_all = abap_false.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+      " Sync: value sets must be identical (no extra existing values)
+      IF lv_all = abap_true AND rb_sync = abap_true AND lv_cnt_inst <> lv_cnt_csv.
+        lv_all = abap_false.
+      ENDIF.
+      IF lv_all = abap_false.
+        EXIT.
+      ENDIF.
+    ENDLOOP.
+    IF lv_all = abap_true.
+      ev_state = 'C'.
+      ev_note  = |{ iv_object } by { lv_ci }|.
+      RETURN.
+    ENDIF.
+  ENDLOOP.
+
+  " 3. Score each instance by exact CSV value matches across all group fields
+  LOOP AT lt_inst INTO DATA(lv_si).
+    DATA(lv_score) = 0.
+    LOOP AT lt_grp INTO DATA(ls_gs).
+      LOOP AT it_pt1251 TRANSPORTING NO FIELDS
+        WHERE object = iv_object AND auth = lv_si AND field = ls_gs-field
+          AND deleted = space AND copied <> 'I'
+          AND low = ls_gs-val_low AND high = ls_gs-val_high.
+        lv_score = lv_score + 1.
+        EXIT.
+      ENDLOOP.
+    ENDLOOP.
+    IF lv_score > lv_best.
+      lv_best = lv_score.
+      CLEAR lt_best.
+      APPEND lv_si TO lt_best.
+    ELSEIF lv_score = lv_best.
+      APPEND lv_si TO lt_best.
+    ENDIF.
+  ENDLOOP.
+
+  DATA(lv_inst_txt) = concat_lines_of( table = lt_inst sep = `, ` ).
+  IF lv_best <= 0 OR lines( lt_best ) <> 1.
+    ev_state = 'E'.
+    ev_note  = |{ iv_object }: { lines( lt_inst ) } active instances [{ lv_inst_txt }] and the CSV values do not identify one uniquely. Add the instance (AGR_1251-AUTH) in CSV column 5. No changes made.|.
+    RETURN.
+  ENDIF.
+  DATA(lv_pick) = lt_best[ 1 ].
+
+  " 4. Widening guard: a new write activity on an instance that has another field open with '*'
+  "    (not part of the CSV group) would grant write access to everything -> require explicit column 5.
+  DATA(lv_adds_write) = abap_false.
+  LOOP AT lt_grp INTO DATA(ls_ga) WHERE field = 'ACTVT'.
+    IF ls_ga-val_low = '01' OR ls_ga-val_low = '02' OR ls_ga-val_low = '06' OR ls_ga-val_low = '*'
+       OR ls_ga-val_high IS NOT INITIAL.
+      DATA(lv_has_act) = abap_false.
+      LOOP AT it_pt1251 TRANSPORTING NO FIELDS
+        WHERE object = iv_object AND auth = lv_pick AND field = 'ACTVT'
+          AND deleted = space AND copied <> 'I'
+          AND low = ls_ga-val_low AND high = ls_ga-val_high.
+        lv_has_act = abap_true.
+        EXIT.
+      ENDLOOP.
+      IF lv_has_act = abap_false.
+        lv_adds_write = abap_true.
+        EXIT.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+  IF lv_adds_write = abap_true.
+    LOOP AT it_pt1251 INTO DATA(ls_open)
+      WHERE object = iv_object AND auth = lv_pick
+        AND deleted = space AND copied <> 'I'
+        AND field <> 'ACTVT' AND low = '*' AND high IS INITIAL.
+      IF line_exists( lt_grp_flds[ table_line = ls_open-field ] ).
+        CONTINUE.
+      ENDIF.
+      ev_state = 'E'.
+      ev_note  = |{ iv_object }: auto-selected instance { lv_pick } has { ls_open-field } = '*'; adding a write activity there would widen access. Confirm by putting { lv_pick } in CSV column 5. No changes made.|.
+      RETURN.
+    ENDLOOP.
+  ENDIF.
+
+  ev_state = 'S'.
+  APPEND lv_pick TO et_sel.
 ENDFORM.
 
 *&---------------------------------------------------------------------*

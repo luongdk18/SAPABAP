@@ -1438,6 +1438,13 @@ FORM process_role_generation.
                 OTHERS                  = 3.
             lv_rc = sy-subrc.
 
+            " Persist the menu change while still holding the role lock, BEFORE dequeue and profile
+            " generation: generate_master_role_profile / set_org_levels_default issue ROLLBACK WORK on
+            " failure, which would otherwise silently discard the uncommitted menu save.
+            IF lv_rc = 0 AND lv_err_flag IS INITIAL.
+              COMMIT WORK AND WAIT.
+            ENDIF.
+
             CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
               EXPORTING
                 activity_group = ls_role-agr_name
@@ -1737,6 +1744,13 @@ FORM process_role_generation.
                 activity_group_enqueued = 2
                 OTHERS                  = 3.
             lv_rc = sy-subrc.
+
+            " Persist the menu change while still holding the role lock, BEFORE dequeue and profile
+            " generation: generate_master_role_profile / set_org_levels_default issue ROLLBACK WORK on
+            " failure, which would otherwise silently discard the uncommitted menu save.
+            IF lv_rc = 0 AND lv_err_flag IS INITIAL.
+              COMMIT WORK AND WAIT.
+            ENDIF.
 
             CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
               EXPORTING

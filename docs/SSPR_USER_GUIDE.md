@@ -28,8 +28,8 @@ This document describes the architecture, configuration, deployment, and operati
 3. **Automatic Unlock on Password Reset**:
    - When a user resets their password, the system calls **`BAPI_USER_UNLOCK`** only **after** **`BAPI_USER_CHANGE`** has succeeded. If password validation fails, `BAPI_TRANSACTION_ROLLBACK` is executed so the account lock state is never altered on a failed attempt.
 4. **Environment-Aware Password State (Production vs. Non-Production)**:
-   - **Production Systems (`sy-sysid CS 'P'`)**: Strictly adheres to SAP standard BAPI lifecycle (`BAPI_USER_CHANGE`) with zero direct database modifications on `USR02`, preserving full SAP Change Document audit trails. The user is informed on screen and by email that SAP will prompt them to change the initial password one more time upon first logon.
-   - **Non-Production Systems (Dev/Test/Sandbox where `sy-sysid` does not contain `'P'`)**: Automatically sets productive password flags (`PWDINITIAL = 2`, `PWDSTATE = 0`, `BCDA1 = 00000000`, `LTIME = sy-uzeit`) for testing convenience.
+   - **Production Systems (`sy-sysid CS 'P'` OR `T000-CCCATEGORY = 'P'` for the current client, or `T000` unreadable — fail-closed)**: Strictly adheres to SAP standard BAPI lifecycle (`BAPI_USER_CHANGE`) with zero direct database modifications on `USR02`, preserving full SAP Change Document audit trails. The user is informed on screen and by email that SAP will prompt them to change the initial password one more time upon first logon.
+   - **Non-Production Systems (`sy-sysid` does not contain `'P'` AND client category is not `'P'`)**: after the BAPI commit, sets productive password flags directly on `USR02` (`PWDINITIAL = 2`, `PWDSTATE = 0`, `BCDA1 = 00000000`, `LTIME = sy-uzeit`, `PWDCHGDATE = sy-datum`), commits, and clears user buffers (`SUSR_USER_BUFFERS_CLEAR`) so the user can log on without a forced change. This is an accepted convenience exception to the zero-direct-update rule: no change document is written for the flag flip, and `LTIME` is overwritten. Make sure every productive client is flagged `CCCATEGORY = 'P'` in `SCC4`, otherwise it is treated as Non-Production.
 5. **Cryptographic Token Security (CSPRNG + SHA-256 Hashing)**:
    - Tokens are generated using SAP's cryptographic random generator (`GENERATE_SEC_RANDOM`, 32 bytes / 256 bits) and stored in `ZSSPR_TOKENS` exclusively as **SHA-256 hashes** (`CL_ABAP_MESSAGE_DIGEST`).
    - Token expiration (15 minutes) and attempt limits (max 5 failed attempts) are enforced identically on both `GET` and `POST` requests, with atomic database claiming (`WHERE status = 'PENDING'`) to prevent race conditions.
@@ -197,8 +197,9 @@ sequenceDiagram
         else Action: Reset Password
             Web-->>User: Displays Set New Password form (10+ char policy checklist)
             User->>Web: Enters & confirms new password
-            Web->>SAP: BAPI_USER_UNLOCK (Automatic unlock)
-            Web->>SAP: BAPI_USER_CHANGE (productive_pwd = 'X') & Commit
+            Web->>SAP: BAPI_USER_CHANGE (productive_pwd = space) & Commit
+            Web->>SAP: BAPI_USER_UNLOCK (only if change succeeded) & Commit
+            Web->>SAP: Non-PRD only: USR02 productive flags & buffer clear
             SAP->>Mail: Sends password updated confirmation
             Web-->>User: Screen: "Password Updated (Direct SAP GUI login ready)"
         end
@@ -231,7 +232,7 @@ Run report **`Z_USER_03_SSPR_ADMIN`** in transaction `SE38` or `SA38`:
 ## 7. Security & Compliance Architecture
 
 - **Standard SAP BAPIs**: User modifications and unlocks are performed through certified standard APIs (`BAPI_USER_CHANGE`, `BAPI_USER_UNLOCK`, `BAPI_USER_GET_DETAIL`).
-- **Productive Password Flags**: BAPI `productive_pwd = 'X'` combined with productive USR02 state updates (`PWDINITIAL = 2`, `PWDSTATE = 0 / 255`, `BCDA1 = 00000000`, `LTIME = sy-uzeit`) ensures direct SAP GUI access without prompt to change password.
+- **Password State**: `BAPI_USER_CHANGE` is always called with `productive_pwd = space`, so the new password is initial. On Production the user is prompted to change it once at first logon. On Non-Production the handler then sets `USR02` productive flags directly (`PWDINITIAL = 2`, `PWDSTATE = 0`, `BCDA1 = 00000000`, `LTIME = sy-uzeit`) so no change prompt appears (see section 2, item 4).
 - **Single-Use Replay Protection**: Each UUID token can only be consumed once. Upon successful completion, its status transitions immediately to `USED`.
 - **Short Expiration Window**: Tokens have a strict 15-minute Time-To-Live (TTL).
 - **Administrative Account Protection**: Self-service actions are hard-blocked for critical system accounts (`SAP*`, `DDIC`, `TMSADM`, etc.) and users assigned to administrative user groups (`SUPER`, `ADMIN`).

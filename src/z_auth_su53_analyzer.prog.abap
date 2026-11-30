@@ -140,7 +140,8 @@ DATA: gt_missing_auth  TYPE tt_missing_auth,
       gv_in_refresh    TYPE abap_bool,
       go_docking       TYPE REF TO cl_gui_docking_container,
       go_grid_roles    TYPE REF TO cl_gui_alv_grid,
-      go_grid_auths    TYPE REF TO cl_gui_alv_grid.
+      go_grid_auths    TYPE REF TO cl_gui_alv_grid,
+      gt_der_issues    TYPE string_table. " Derived roles skipped/failed during propagation (role + reason)
 
 CONSTANTS: gc_icon_red    TYPE c LENGTH 12 VALUE '@0A@ [ERR]',
            gc_icon_green  TYPE c LENGTH 12 VALUE '@08@ [OK]',
@@ -2094,6 +2095,45 @@ FORM add_selected_auths_to_role.
     MESSAGE 'Role modification cancelled by user.' TYPE 'S'.
     RETURN.
   ENDIF.
+
+  " Pre-flight lock check (all-or-nothing): verify the Leading Role AND every derived child role can be
+  " locked BEFORE any menu / auth / profile change is committed. If any role is open in PFCG edit mode
+  " (foreign lock), abort with zero DB writes instead of updating the master and silently skipping children.
+  DATA: lt_pre_lock_roles TYPE tt_agr_name,
+        lv_pre_locked_txt TYPE string.
+  CLEAR: lt_pre_lock_roles, lv_pre_locked_txt.
+  APPEND lv_target_role TO lt_pre_lock_roles.
+  APPEND LINES OF lt_child_roles TO lt_pre_lock_roles.
+  LOOP AT lt_pre_lock_roles INTO DATA(lv_pre_lock_role).
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+      EXPORTING
+        activity_group = lv_pre_lock_role
+        no_dialog      = 'X'
+      EXCEPTIONS
+        foreign_lock   = 1
+        system_error   = 2
+        OTHERS         = 3.
+    IF sy-subrc = 0.
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+        EXPORTING
+          activity_group = lv_pre_lock_role
+        EXCEPTIONS
+          OTHERS         = 0.
+    ELSE.
+      DATA(lv_pre_lock_usr) = sy-msgv1.
+      lv_pre_locked_txt = COND #(
+        WHEN lv_pre_locked_txt IS INITIAL THEN |{ lv_pre_lock_role }|
+        ELSE |{ lv_pre_locked_txt }, { lv_pre_lock_role }| ).
+      IF lv_pre_lock_usr IS NOT INITIAL.
+        lv_pre_locked_txt = |{ lv_pre_locked_txt } (by { lv_pre_lock_usr })|.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+  IF lv_pre_locked_txt IS NOT INITIAL.
+    MESSAGE |No changes made. Role(s) locked in PFCG: { lv_pre_locked_txt }. Exit Edit mode and retry.| TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+  CLEAR gt_der_issues.
 
   " Take snapshot of active objects in Master Role before any menu / auth additions
   SELECT DISTINCT object FROM agr_1250
@@ -4852,6 +4892,7 @@ FORM derive_specific_objects
       OTHERS            = 2.
   IF sy-subrc = 2.
     cv_gen_failed = abap_true.
+    PERFORM note_child_issue USING pv_leading_role 'master org levels unreadable, no derived role updated'.
     RETURN.
   ENDIF.
 
@@ -4865,6 +4906,7 @@ FORM derive_specific_objects
       ID 'ACTVT'     FIELD '02'.
     IF sy-subrc <> 0.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'no S_USER_AGR 02'.
       CONTINUE.
     ENDIF.
 
@@ -4879,6 +4921,7 @@ FORM derive_specific_objects
         OTHERS         = 3.
     IF sy-subrc <> 0.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'locked'.
       CONTINUE.
     ENDIF.
 
@@ -4896,6 +4939,7 @@ FORM derive_specific_objects
         EXPORTING
           activity_group = lv_child_role.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'read error'.
       CONTINUE.
     ENDIF.
 
@@ -4912,6 +4956,7 @@ FORM derive_specific_objects
         EXPORTING
           activity_group = lv_child_role.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'read error'.
       CONTINUE.
     ENDIF.
 
@@ -4928,6 +4973,7 @@ FORM derive_specific_objects
         EXPORTING
           activity_group = lv_child_role.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'read error'.
       CONTINUE.
     ENDIF.
 
@@ -5004,6 +5050,7 @@ FORM derive_specific_objects
         EXPORTING
           activity_group = lv_child_role.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'S_USER_VAL check failed'.
       CONTINUE.
     ENDIF.
 
@@ -5348,6 +5395,7 @@ FORM derive_specific_objects
         EXPORTING
           activity_group = lv_child_role.
       cv_gen_failed = abap_true.
+      PERFORM note_child_issue USING lv_child_role 'S_USER_VAL check failed'.
       CONTINUE.
     ENDIF.
 
@@ -5556,6 +5604,7 @@ FORM derive_specific_objects
           EXPORTING
             activity_group = lv_child_role.
         cv_gen_failed = abap_true.
+        PERFORM note_child_issue USING lv_child_role 'save error, rolled back'.
         CONTINUE.
       ENDIF.
 
@@ -5585,6 +5634,7 @@ FORM derive_specific_objects
         ROLLBACK WORK.
         CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
         cv_gen_failed = abap_true.
+        PERFORM note_child_issue USING lv_child_role 'profile generation failed'.
       ENDIF.
     ELSE.
       DATA: lv_dc_col TYPE char10,
@@ -5615,6 +5665,7 @@ FORM derive_specific_objects
           ROLLBACK WORK.
           CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
           cv_gen_failed = abap_true.
+          PERFORM note_child_issue USING lv_child_role 'profile generation failed'.
         ENDIF.
       ENDIF.
     ENDIF.
@@ -5680,6 +5731,11 @@ FORM recheck_auths_after_add USING pv_target_role TYPE agr_name
   ENDIF.
   IF pv_menu_failed > 0.
     lv_msg = |{ lv_msg } Menu skipped:{ pv_failed_txt }.|.
+    lv_has_info = abap_true.
+  ENDIF.
+  IF gt_der_issues IS NOT INITIAL.
+    DATA(lv_der_issue_txt) = concat_lines_of( table = gt_der_issues sep = `, ` ).
+    lv_msg = |{ lv_msg } Derived role(s) NOT updated: { lv_der_issue_txt }; fix and re-run for them.|.
     lv_has_info = abap_true.
   ENDIF.
   IF pv_gen_failed = abap_true.
@@ -6018,3 +6074,17 @@ CLASS lcl_event_handler IMPLEMENTATION.
     ENDIF.
   ENDMETHOD.
 ENDCLASS.
+
+*&---------------------------------------------------------------------*
+*& Form note_child_issue
+*&---------------------------------------------------------------------*
+* Records a derived role that was skipped or failed during propagation
+* so the final status message names it explicitly.
+*&---------------------------------------------------------------------*
+FORM note_child_issue USING pv_role   TYPE agr_name
+                            pv_reason TYPE clike.
+  DATA(lv_issue) = |{ pv_role } ({ pv_reason })|.
+  IF NOT line_exists( gt_der_issues[ table_line = lv_issue ] ).
+    APPEND lv_issue TO gt_der_issues.
+  ENDIF.
+ENDFORM.

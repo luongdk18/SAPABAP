@@ -48,9 +48,9 @@ Automates the mass assignment of SAP authorization roles (Single, Derived, and C
 ## ⚙️ Key Technical Features
 
 1. **Two-Way Synchronization (`rb_sync = 'X'`)**: Performs automated diff comparison between existing roles in `AGR_USERS` and incoming CSV records:
-   - **Adds Missing / Expired Roles**: assigns newly granted roles (or roles whose previous assignment expired before `p_from`).
+   - **Adds Missing / Expired Roles**: assigns newly granted roles (or roles with no existing period that fully covers `[p_from, p_to]`).
    - **Removes Surplus Roles**: safely revokes direct roles not listed in the CSV.
-   - **Retains Existing Valid Periods**: keeps matching roles with their original `(from_dat, to_dat)` intact whenever an active/overlapping validity period (`from_dat <= p_to AND to_dat >= p_from`) already exists — preventing duplicate/split assignments on subsequent runs.
+   - **Retains Existing Valid Periods**: for roles listed in the CSV, every existing period that fully covers `[p_from, p_to]`, starts after `p_to` (future renewal), or is still valid today (`to_dat >= sy-datum`) is kept with its original `(from_dat, to_dat)`. Only expired periods (`to_dat < sy-datum`) that do not cover `[p_from, p_to]` are dropped. If no existing period fully covers `[p_from, p_to]`, the period `[p_from, p_to]` is added alongside the kept ones (enable `p_dedup` to merge overlapping periods).
 2. **Safe Append Mode (`rb_app = 'X'`)**: Preserves every existing role and its original validity period untouched, skipping any CSV role that already has an active/overlapping valid period in SAP, and only appending roles not yet validly assigned.
 3. **Clear Duplicate Role Periods (`p_dedup = 'X'`)**: Optional cleanup checkbox that removes duplicate validity-period rows for the same role on a user via standard `BAPI_USER_ACTGROUPS_ASSIGN`. Always retains the **longest & oldest** period per role (sorted by `to_dat DESCENDING`, then `from_dat ASCENDING`, e.g., keeps `14.11.2026–31.12.9999` and removes `25.11.2026–31.12.9999` without ever letting an expired period overwrite an active one).
 4. **Missing Role Isolation**: If specific roles are missing from `AGR_DEFINE`, valid roles are still processed, while missing roles are reported in `Missing Roles` with `@09@ [WARN]`.
