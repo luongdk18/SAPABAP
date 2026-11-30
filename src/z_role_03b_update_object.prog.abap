@@ -43,7 +43,9 @@ TYPES: BEGIN OF ty_role_auth,
          field    TYPE xufield,
          val_low  TYPE xuval,
          val_high TYPE xuval,
-       END OF ty_role_auth.
+       END OF ty_role_auth,
+       ty_t_pt1251    TYPE STANDARD TABLE OF pt1251,
+       ty_t_role_auth TYPE STANDARD TABLE OF ty_role_auth.
 
 TYPES: BEGIN OF ty_obj_fld,
          object TYPE xuobject,
@@ -94,7 +96,8 @@ SELECTION-SCREEN END OF BLOCK b_file.
 
 SELECTION-SCREEN BEGIN OF BLOCK b_opt WITH FRAME TITLE b_tit2.
   PARAMETERS: p_test   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
-              p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
+              p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X',
+              p_star   TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
   SELECTION-SCREEN ULINE.
   PARAMETERS: rb_sync  RADIOBUTTON GROUP rmod DEFAULT 'X',
               rb_app   RADIOBUTTON GROUP rmod.
@@ -110,6 +113,7 @@ INITIALIZATION.
   %_p_file_%_app_%-text   = 'File Path'.
   %_p_test_%_app_%-text   = 'Simulation (Test Run)'.
   %_p_genprf_%_app_%-text = 'Regenerate Auth Profiles'.
+  %_p_star_%_app_%-text   = 'Fill Open Fields with "*"'.
   %_rb_sync_%_app_%-text  = 'Two-Way Sync (Replace Values)'.
   %_rb_app_%_app_%-text   = 'Append Only (Keep Existing)'.
 
@@ -268,14 +272,14 @@ FORM read_csv_file USING iv_file TYPE localfile.
 
   CLEAR lv_line_idx.
   LOOP AT lt_file_records INTO lv_line.
-    lv_line_idx = lv_line_idx + 1.
-    IF lv_line_idx = 1 AND lv_line IS NOT INITIAL AND lv_line(1) = lv_utf8_bom.
+    IF sy-tabix = 1 AND lv_line IS NOT INITIAL AND lv_line(1) = lv_utf8_bom.
       SHIFT lv_line LEFT BY 1 PLACES.
     ENDIF.
     REPLACE ALL OCCURRENCES OF cl_abap_char_utilities=>cr_lf(1) IN lv_line WITH ''.
     IF lv_line IS INITIAL.
       CONTINUE.
     ENDIF.
+    lv_line_idx = lv_line_idx + 1.
 
     IF lv_delim_set = abap_false.
       PERFORM detect_csv_delimiter USING lv_line CHANGING lv_file_delim.
@@ -429,7 +433,8 @@ FORM parse_csv_line USING    iv_line  TYPE string
   IF lines( lt_tokens ) >= 3.
     ev_col3 = lt_tokens[ 3 ].
     DATA(lv_trim_col3) = condense( ev_col3 ).
-    IF lv_trim_col3 = ''' ''' OR lv_trim_col3 = '''  '''.
+    IF lv_trim_col3 = ''' ''' OR lv_trim_col3 = '''  '''
+       OR lv_trim_col3 = '''   ''' OR lv_trim_col3 = ''''''.
       ev_col3 = ''' '''.
     ELSE.
       ev_col3 = lv_trim_col3.
@@ -437,7 +442,13 @@ FORM parse_csv_line USING    iv_line  TYPE string
   ENDIF.
   IF lines( lt_tokens ) >= 4.
     ev_col4 = lt_tokens[ 4 ].
-    ev_col4 = condense( ev_col4 ).
+    DATA(lv_trim_col4) = condense( ev_col4 ).
+    IF lv_trim_col4 = ''' ''' OR lv_trim_col4 = '''  '''
+       OR lv_trim_col4 = '''   ''' OR lv_trim_col4 = ''''''.
+      ev_col4 = ''' '''.
+    ELSE.
+      ev_col4 = lv_trim_col4.
+    ENDIF.
   ENDIF.
 ENDFORM.
 
@@ -528,7 +539,8 @@ FORM aggregate_input_data.
     lv_field  = lv_fld_str.
 
     " Preserve valid empty/space value ' ' or strip Excel formula wrapping
-    IF lv_low_str = ''' ''' OR lv_low_str = '''  ''' OR lv_low_str = '''   '''.
+    IF lv_low_str = ''' ''' OR lv_low_str = '''  '''
+       OR lv_low_str = '''   ''' OR lv_low_str = ''''''.
       lv_low_str = ''' '''.
     ELSEIF lv_low_str CP '="*"' OR lv_low_str CP '=*'.
       REPLACE FIRST OCCURRENCE OF '="' IN lv_low_str WITH ''.
@@ -537,7 +549,8 @@ FORM aggregate_input_data.
       lv_low_str = condense( lv_low_str ).
     ENDIF.
 
-    IF lv_high_str = ''' ''' OR lv_high_str = '''  ''' OR lv_high_str = '''   '''.
+    IF lv_high_str = ''' ''' OR lv_high_str = '''  '''
+       OR lv_high_str = '''   ''' OR lv_high_str = ''''''.
       lv_high_str = ''' '''.
     ELSEIF lv_high_str CP '="*"' OR lv_high_str CP '=*'.
       REPLACE FIRST OCCURRENCE OF '="' IN lv_high_str WITH ''.
@@ -565,8 +578,8 @@ FORM aggregate_input_data.
       DATA(lv_act_inv_rsn) = ``.
       IF strlen( lv_low_str ) > 2 OR ( lv_high_str IS NOT INITIAL AND strlen( lv_high_str ) > 2 ).
         lv_act_inv_rsn = |ACTVT value exceeds 2 characters for '{ lv_obj_fld }'. Skipped.|.
-      ELSEIF lv_high_str IS NOT INITIAL AND ( lv_low_str CA '*+' OR lv_high_str CA '*+' ).
-        lv_act_inv_rsn = |Wildcards are not allowed inside ACTVT range for '{ lv_obj_fld }'. Skipped.|.
+      ELSEIF lv_high_str IS NOT INITIAL AND ( lv_low_str IS INITIAL OR lv_low_str CA '*+' OR lv_high_str CA '*+' ).
+        lv_act_inv_rsn = |Invalid or wildcard ACTVT range for '{ lv_obj_fld }'. Skipped.|.
       ELSEIF lv_high_str IS NOT INITIAL AND lv_low_str > lv_high_str.
         lv_act_inv_rsn = |Invalid ACTVT range '{ lv_low_str }-{ lv_high_str }' (low > high) for '{ lv_obj_fld }'. Skipped.|.
       ENDIF.
@@ -578,6 +591,31 @@ FORM aggregate_input_data.
             agr_name = lv_role_raw
             item     = lv_act_key
             reason   = lv_act_inv_rsn
+          ) TO gt_invalid_items.
+        ENDIF.
+        CONTINUE.
+      ENDIF.
+    ENDIF.
+
+    IF lv_object = 'S_START' AND ( lv_field = 'AUTHPGMID' OR lv_field = 'AUTHOBJTYP' ).
+      IF lv_low_str <> ''' ''' AND lv_low_str <> ''''''.
+        TRANSLATE lv_low_str TO UPPER CASE.
+      ENDIF.
+      IF lv_high_str <> ''' ''' AND lv_high_str <> ''''''.
+        TRANSLATE lv_high_str TO UPPER CASE.
+      ENDIF.
+      IF ( lv_low_str <> ''' ''' AND strlen( lv_low_str ) > 4 )
+         OR ( lv_high_str <> ''' ''' AND strlen( lv_high_str ) > 4 ).
+        DATA(lv_sta_rng) = COND string(
+          WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+          ELSE lv_low_str ).
+        DATA(lv_sta_key) = |{ lv_obj_fld }={ lv_sta_rng }|.
+        READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_sta_key TRANSPORTING NO FIELDS.
+        IF sy-subrc <> 0.
+          APPEND VALUE ty_invalid_item(
+            agr_name = lv_role_raw
+            item     = lv_sta_key
+            reason   = |Value exceeds SAP 4-char limit for '{ lv_obj_fld }'. Skipped.|
           ) TO gt_invalid_items.
         ENDIF.
         CONTINUE.
@@ -623,6 +661,22 @@ FORM aggregate_input_data.
             output = lv_alpha_obj_10.
         lv_high_str = lv_alpha_obj_10.
       ENDIF.
+    ENDIF.
+
+    IF strlen( lv_low_str ) > 40 OR strlen( lv_high_str ) > 40.
+      DATA(lv_len_rng) = COND string(
+        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+        ELSE lv_low_str ).
+      DATA(lv_len_key) = |{ lv_obj_fld }={ lv_len_rng }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_len_key TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_len_key
+          reason   = |Value exceeds SAP 40-char limit for '{ lv_obj_fld }'. Skipped.|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
     ENDIF.
 
     lv_low  = lv_low_str.
@@ -755,6 +809,15 @@ FORM process_object_update.
 
     ls_res-parent_agr = lv_parent_chk.
 
+    DATA(lv_is_master_role) = abap_false.
+    IF lv_parent_chk IS INITIAL.
+      SELECT SINGLE agr_name FROM agr_define INTO @DATA(lv_ch_chk)
+        WHERE parent_agr = @ls_role-agr_name.
+      IF sy-subrc = 0.
+        lv_is_master_role = abap_true.
+      ENDIF.
+    ENDIF.
+
     " Fetch Role Description from AGR_TEXTS
     SELECT SINGLE text FROM agr_texts INTO @ls_res-role_desc
       WHERE agr_name = @ls_role-agr_name AND spras = @sy-langu AND line = '00000'.
@@ -798,7 +861,20 @@ FORM process_object_update.
         no_data_available = 1
         OTHERS            = 2.
 
-    IF sy-subrc = 2.
+    IF sy-subrc = 1 OR lt_pt1250 IS INITIAL.
+      IF lv_enq_held = abap_true.
+        CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+          EXPORTING
+            activity_group = ls_role-agr_name
+          EXCEPTIONS
+            OTHERS         = 0.
+      ENDIF.
+      ls_res-status  = gc_status_warn.
+      ls_res-action  = 'NO-AUTH'.
+      ls_res-message = |Role '{ ls_role-agr_name }' contains no authorization data (AGR_1250 empty).|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ELSEIF sy-subrc = 2.
       IF lv_enq_held = abap_true.
         CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
           EXPORTING
@@ -822,7 +898,20 @@ FORM process_object_update.
         no_data_available = 1
         OTHERS            = 2.
 
-    IF sy-subrc = 2.
+    IF sy-subrc = 1 OR lt_pt1251 IS INITIAL.
+      IF lv_enq_held = abap_true.
+        CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+          EXPORTING
+            activity_group = ls_role-agr_name
+          EXCEPTIONS
+            OTHERS         = 0.
+      ENDIF.
+      ls_res-status  = gc_status_warn.
+      ls_res-action  = 'NO-AUTH'.
+      ls_res-message = |Role '{ ls_role-agr_name }' contains no authorization data (AGR_1251 empty).|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ELSEIF sy-subrc = 2.
       IF lv_enq_held = abap_true.
         CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
           EXPORTING
@@ -915,10 +1004,12 @@ FORM process_object_update.
             ENDIF.
             lv_tz_row_cnt = 1.
           ELSEIF ls_tz_in-val_high IS NOT INITIAL.
+            DATA(lv_tz_lo) = CONV activ_auth( ls_tz_in-val_low ).
+            DATA(lv_tz_hi) = CONV activ_auth( ls_tz_in-val_high ).
             LOOP AT gt_tactz INTO DATA(ls_tz_r)
               WHERE brobj = ls_of-object
-                AND actvt >= ls_tz_in-val_low
-                AND actvt <= ls_tz_in-val_high.
+                AND actvt >= lv_tz_lo
+                AND actvt <= lv_tz_hi.
               lv_tz_row_cnt = lv_tz_row_cnt + 1.
               READ TABLE lt_obj_csv_vals WITH KEY val_low = ls_tz_r-actvt val_high = space TRANSPORTING NO FIELDS.
               IF sy-subrc <> 0.
@@ -1037,36 +1128,41 @@ FORM process_object_update.
         ENDIF.
 
         IF lv_inst_chg = abap_true.
-          " S_USER_VAL check for any newly added authorization value(s)
-          LOOP AT lt_target_vals INTO DATA(ls_sv_chk).
-            READ TABLE lt_cur_inst WITH KEY low = ls_sv_chk-val_low high = ls_sv_chk-val_high
-              TRANSPORTING NO FIELDS.
-            IF sy-subrc = 0.
-              CONTINUE.
-            ENDIF.
-            DATA(lv_sv_lo) = COND xuval( WHEN ls_sv_chk-val_low = ''' ''' THEN space ELSE ls_sv_chk-val_low ).
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_of-object
-              ID 'AUTH_FIELD' FIELD ls_of-field
-              ID 'AUTH_VALUE' FIELD lv_sv_lo.
-            IF sy-subrc <> 0.
-              lv_sval_abort = abap_true.
-              lv_sval_msg   = |No authorization (S_USER_VAL) for { ls_of-object }-{ ls_of-field } = '{ ls_sv_chk-val_low }'.|.
-              EXIT.
-            ENDIF.
-            IF ls_sv_chk-val_high IS NOT INITIAL.
-              DATA(lv_sv_hi) = COND xuval( WHEN ls_sv_chk-val_high = ''' ''' THEN space ELSE ls_sv_chk-val_high ).
-              AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                ID 'OBJECT'     FIELD ls_of-object
-                ID 'AUTH_FIELD' FIELD ls_of-field
-                ID 'AUTH_VALUE' FIELD lv_sv_hi.
-              IF sy-subrc <> 0.
-                lv_sval_abort = abap_true.
-                lv_sval_msg   = |No authorization (S_USER_VAL) for { ls_of-object }-{ ls_of-field } = '{ ls_sv_chk-val_high }'.|.
+          " Authority check for added AND deleted/replaced values (S_USER_TCD, S_USER_STA, or S_USER_VAL)
+          IF ls_of-object = 'S_START'.
+            PERFORM check_s_start_auth USING ls_of-field lv_auth_id lt_pt1251 lt_target_vals
+                                       CHANGING lv_sval_abort lv_sval_msg.
+          ELSE.
+            LOOP AT lt_target_vals INTO DATA(ls_sv_chk).
+              READ TABLE lt_cur_inst WITH KEY low = ls_sv_chk-val_low high = ls_sv_chk-val_high
+                TRANSPORTING NO FIELDS.
+              IF sy-subrc = 0.
+                CONTINUE.
+              ENDIF.
+              PERFORM check_obj_val_auth USING ls_of-object ls_of-field
+                                               ls_sv_chk-val_low ls_sv_chk-val_high
+                                         CHANGING lv_sval_abort lv_sval_msg.
+              IF lv_sval_abort = abap_true.
                 EXIT.
               ENDIF.
+            ENDLOOP.
+            IF lv_sval_abort = abap_false.
+              LOOP AT lt_cur_inst INTO DATA(ls_sv_old)
+                WHERE ( low IS NOT INITIAL OR high IS NOT INITIAL )
+                  AND low <> '-1' AND low <> '$'.
+                READ TABLE lt_target_vals WITH KEY val_low = ls_sv_old-low val_high = ls_sv_old-high
+                  TRANSPORTING NO FIELDS.
+                IF sy-subrc <> 0.
+                  PERFORM check_obj_val_auth USING ls_of-object ls_of-field
+                                                   ls_sv_old-low ls_sv_old-high
+                                             CHANGING lv_sval_abort lv_sval_msg.
+                  IF lv_sval_abort = abap_true.
+                    EXIT.
+                  ENDIF.
+                ENDIF.
+              ENDLOOP.
             ENDIF.
-          ENDLOOP.
+          ENDIF.
           IF lv_sval_abort = abap_true.
             EXIT.
           ENDIF.
@@ -1080,24 +1176,34 @@ FORM process_object_update.
           ENDIF.
 
           " Apply in memory only for this changed (object, auth, field) instance
-          " TPR_ST_MOD: overwriting populated Standard ('S') or Changed ('M') sets 'M'; filling open sets 'G'
+          " TPR_ST_MOD: keep 'U' on manual rows/headers; overriding populated 'S'/'M' sets uniform 'M'; open sets 'G'
           READ TABLE lt_cur_inst INTO DATA(ls_tmpl) INDEX 1.
           IF sy-subrc = 0.
+            DATA(lv_has_u_fld)    = abap_false.
             DATA(lv_overrode_std) = abap_false.
             LOOP AT lt_cur_inst INTO DATA(ls_chk_mod).
-              IF ( ls_chk_mod-modified = 'S' AND ( ls_chk_mod-low IS NOT INITIAL OR ls_chk_mod-high IS NOT INITIAL ) )
-                 OR ls_chk_mod-modified = 'M'.
+              IF ls_chk_mod-modified = 'U'.
+                lv_has_u_fld = abap_true.
+              ELSEIF ( ls_chk_mod-modified = 'S' AND ( ls_chk_mod-low IS NOT INITIAL OR ls_chk_mod-high IS NOT INITIAL ) )
+                     OR ls_chk_mod-modified = 'M'.
                 lv_overrode_std = abap_true.
-                EXIT.
               ENDIF.
             ENDLOOP.
 
-            DATA(lv_fld_mod) = COND char1( WHEN lv_overrode_std = abap_true THEN 'M' ELSE 'G' ).
+            DATA(lv_fld_mod) = COND char1(
+              WHEN lv_has_u_fld = abap_true THEN 'U'
+              WHEN lv_overrode_std = abap_true THEN 'M'
+              ELSE 'G' ).
             LOOP AT lt_pt1250 ASSIGNING FIELD-SYMBOL(<ls_a50>)
               WHERE object = ls_of-object AND auth = lv_auth_id
                 AND deleted = space AND copied <> 'I'.
-              IF <ls_a50>-modified = 'U'.
+              IF <ls_a50>-modified = 'U' OR lv_has_u_fld = abap_true.
                 lv_fld_mod = 'U'.
+                IF <ls_a50>-modified <> 'U'.
+                  <ls_a50>-modified = 'U'.
+                  <ls_a50>-neu      = COND #( WHEN <ls_a50>-neu IS NOT INITIAL THEN <ls_a50>-neu ELSE 'O' ).
+                  lv_mod1250        = abap_true.
+                ENDIF.
               ELSEIF lv_overrode_std = abap_true.
                 lv_fld_mod = 'M'.
                 IF <ls_a50>-modified <> 'M'.
@@ -1124,14 +1230,13 @@ FORM process_object_update.
               DATA(ls_new_51) = ls_tmpl.
               ls_new_51-low      = ls_fv-val_low.
               ls_new_51-high     = ls_fv-val_high.
+              ls_new_51-modified = lv_fld_mod.
               READ TABLE lt_cur_inst INTO DATA(ls_orig_v)
                 WITH KEY low = ls_fv-val_low high = ls_fv-val_high.
-              IF sy-subrc = 0 AND ls_orig_v-modified IS NOT INITIAL.
-                ls_new_51-modified = ls_orig_v-modified.
-                ls_new_51-neu      = COND #( WHEN ls_orig_v-neu IS NOT INITIAL THEN ls_orig_v-neu ELSE 'O' ).
+              IF sy-subrc = 0 AND ls_orig_v-neu IS NOT INITIAL.
+                ls_new_51-neu = ls_orig_v-neu.
               ELSE.
-                ls_new_51-modified = lv_fld_mod.
-                ls_new_51-neu      = COND #( WHEN ls_tmpl-neu IS NOT INITIAL THEN ls_tmpl-neu ELSE 'O' ).
+                ls_new_51-neu = COND #( WHEN ls_tmpl-neu IS NOT INITIAL THEN ls_tmpl-neu ELSE 'O' ).
               ENDIF.
               APPEND ls_new_51 TO lt_pt1251.
             ENDLOOP.
@@ -1187,6 +1292,37 @@ FORM process_object_update.
         ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
         ls_res-action  = 'UP-TO-DATE'.
         ls_res-message = |[Simulated] All matching auth fields are already up-to-date.|.
+        IF p_genprf = abap_true.
+          DATA(lv_sim_skip_m) = abap_false.
+          IF lv_is_master_role = abap_true.
+            SELECT SINGLE @abap_true FROM agr_1252
+              WHERE agr_name = @ls_role-agr_name AND low = @space AND high = @space
+              INTO @lv_sim_skip_m.
+          ENDIF.
+          IF lv_sim_skip_m = abap_false.
+            DATA: lv_sim_col TYPE char10,
+                  lv_sim_msg TYPE char200,
+                  lv_sim_noa TYPE char01.
+            CLEAR: lv_sim_col, lv_sim_msg, lv_sim_noa.
+            CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+              EXPORTING
+                activity_group        = ls_role-agr_name
+              IMPORTING
+                message_text          = lv_sim_msg
+                led_color             = lv_sim_col
+                no_authorization_data = lv_sim_noa
+              EXCEPTIONS
+                OTHERS                = 1.
+            IF lv_sim_noa = 'X'.
+              ls_res-status  = gc_status_warn.
+              ls_res-action  = 'NO-AUTH'.
+              ls_res-message = |[Simulated] Auth fields match, but role has no active authorization data (profile skipped).|.
+            ELSEIF lv_sim_col <> 'GREEN'.
+              ls_res-action  = 'SIMULATE'.
+              ls_res-message = |[Simulated] Auth fields match; profile status is { lv_sim_col } - would { COND string( WHEN p_star = abap_true THEN 'fill open auths with ''*'' and ' ELSE '' ) }regenerate profile.|.
+            ENDIF.
+          ENDIF.
+        ENDIF.
       ENDIF.
 
       IF lv_skip_cnt > 0.
@@ -1201,9 +1337,38 @@ FORM process_object_update.
     ENDIF.
 
     " -----------------------------------------------------------------
-    " 5. Real Run Execution (Enqueue held from Step 2 -> Save -> Timestamp -> Commit -> Dequeue -> Gen)
+    " 5. Real Run Execution (Enqueue held from Step 2 -> Pre-check Gen -> Save -> Timestamp -> Commit -> Dequeue -> Gen)
     " -----------------------------------------------------------------
     IF lv_upd_cnt > 0.
+      " Skip profile generation on Master Role only when truly blank orgs exist (avoids false RED)
+      DATA(lv_skip_m_gen) = abap_false.
+      IF p_genprf = abap_true AND lv_is_master_role = abap_true.
+        SELECT SINGLE @abap_true FROM agr_1252
+          WHERE agr_name = @ls_role-agr_name AND low = @space AND high = @space
+          INTO @lv_skip_m_gen.
+      ENDIF.
+      DATA(lv_eff_genprf) = COND abap_bool( WHEN p_genprf = abap_true AND lv_skip_m_gen = abap_false
+                                            THEN abap_true ELSE abap_false ).
+
+      CLEAR lv_save_err.
+      IF lv_eff_genprf = abap_true.
+        PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+      ENDIF.
+      IF lv_save_err IS NOT INITIAL.
+        IF lv_enq_held = abap_true.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+            EXPORTING
+              activity_group = ls_role-agr_name
+            EXCEPTIONS
+              OTHERS         = 0.
+        ENDIF.
+        ls_res-status  = gc_status_err.
+        ls_res-action  = 'ERROR'.
+        ls_res-message = lv_save_err.
+        APPEND ls_res TO gt_results.
+        CONTINUE.
+      ENDIF.
+
       IF lv_enq_held = abap_false.
         CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
           EXPORTING
@@ -1286,78 +1451,14 @@ FORM process_object_update.
         CONTINUE.
       ENDIF.
 
-      " Skip profile generation on Master/non-derived roles with unmaintained '-1'/blank orgs (avoids false RED)
-      DATA(lv_skip_m_gen) = abap_false.
-      IF p_genprf = abap_true AND lv_parent_chk IS INITIAL.
-        SELECT SINGLE @abap_true FROM agr_1252
-          WHERE agr_name = @ls_role-agr_name AND ( low = '-1' OR low = @space )
-          INTO @lv_skip_m_gen.
-      ENDIF.
-      DATA(lv_eff_genprf) = COND abap_bool( WHEN p_genprf = abap_true AND lv_skip_m_gen = abap_false
-                                            THEN abap_true ELSE abap_false ).
-
       " Regenerate Authorization Profile (only check LED when lv_eff_genprf = 'X')
       IF lv_eff_genprf = abap_true.
-        CLEAR lt_bapiret.
-        CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
-          EXPORTING
-            activity_group        = ls_role-agr_name
-            fill_orgs_with_star   = space
-            fill_fields_with_star = space
-            no_dialog             = 'X'
-            rebuild_auth_data     = space
-            generate_profile      = 'X'
-          IMPORTING
-            return                = lt_bapiret
-          EXCEPTIONS
-            open_auths                     = 1
-            no_auth_for_gen                = 2
-            no_auths                       = 3
-            too_many_auths                 = 4
-            error_when_generating_profile  = 5
-            OTHERS                         = 6.
-        lv_gen_subrc = sy-subrc.
-
-        LOOP AT lt_bapiret INTO DATA(ls_ret) WHERE type CA 'EAX'.
-          IF lv_gen_err IS INITIAL.
-            lv_gen_err = ls_ret-message.
-          ELSE.
-            lv_gen_err = |{ lv_gen_err }; { ls_ret-message }|.
-          ENDIF.
-        ENDLOOP.
-        IF lv_gen_subrc <> 0 AND lv_gen_err IS INITIAL.
-          IF sy-msgid IS NOT INITIAL.
-            MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
-              WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_gen_err.
-          ENDIF.
-          IF lv_gen_err IS INITIAL.
-            lv_gen_err = SWITCH #( lv_gen_subrc
-              WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
-              WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
-              WHEN 3 THEN 'No authorization data found'
-              WHEN 4 THEN 'Too many authorizations for profile'
-              ELSE |Profile generation failed (sy-subrc = { lv_gen_subrc })| ).
-          ENDIF.
-        ENDIF.
-
-        IF lv_gen_subrc = 0 AND lv_gen_err IS INITIAL.
-          COMMIT WORK AND WAIT.
-        ELSE.
-          ROLLBACK WORK.
-          CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-        ENDIF.
-
-        SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
-          WHERE agr_name = @ls_role-agr_name.
-
-        CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
-          EXPORTING
-            activity_group = ls_role-agr_name
-          IMPORTING
-            message_text   = lv_chk_msg
-            led_color      = lv_chk_color
-          EXCEPTIONS
-            OTHERS         = 1.
+        PERFORM gen_and_check_role_profile USING    ls_role-agr_name
+                                           CHANGING lv_gen_subrc
+                                                    lv_gen_err
+                                                    ls_res-profile
+                                                    lv_chk_color
+                                                    lv_chk_msg.
 
         IF lv_chk_color = 'RED'.
           ls_res-status  = gc_status_err.
@@ -1365,7 +1466,7 @@ FORM process_object_update.
           ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
         ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
           ls_res-status  = gc_status_warn.
-          ls_res-action  = 'UPDATED'.
+          ls_res-action  = 'WARNING'.
           ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile warning: { lv_gen_err } { lv_chk_msg }|.
         ELSEIF lv_chk_color = 'GREEN'.
           ls_res-status  = gc_status_ok.
@@ -1376,7 +1477,7 @@ FORM process_object_update.
           ls_res-action  = 'UPDATED'.
           ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile Yellow: { lv_chk_msg }|.
         ELSE.
-          ls_res-status  = gc_status_ok.
+          ls_res-status  = gc_status_warn.
           ls_res-action  = 'UPDATED'.
           ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile status: { lv_chk_color } { lv_chk_msg }|.
         ENDIF.
@@ -1386,7 +1487,7 @@ FORM process_object_update.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'UPDATED'.
         IF lv_skip_m_gen = abap_true AND p_genprf = abap_true.
-          ls_res-message = |Updated { lv_upd_cnt } auth field(s) on Master Role (unmaintained '-1' orgs: profile generation skipped).|.
+          ls_res-message = |Updated { lv_upd_cnt } auth field(s) on Master Role (blank orgs: profile generation skipped).|.
         ELSE.
           ls_res-message = |Updated { lv_upd_cnt } auth field(s). Profile regeneration skipped.|.
         ENDIF.
@@ -1413,6 +1514,63 @@ FORM process_object_update.
       ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
       ls_res-action  = 'UP-TO-DATE'.
       ls_res-message = |All matching auth fields in role are already up-to-date.|.
+      IF p_genprf = abap_true.
+        DATA(lv_skip_m_utd) = abap_false.
+        IF lv_is_master_role = abap_true.
+          SELECT SINGLE @abap_true FROM agr_1252
+            WHERE agr_name = @ls_role-agr_name AND low = @space AND high = @space
+            INTO @lv_skip_m_utd.
+        ENDIF.
+        IF lv_skip_m_utd = abap_false.
+          DATA lv_chk_noa TYPE char01.
+          CLEAR: lv_chk_color, lv_chk_msg, lv_chk_noa.
+          CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+            EXPORTING
+              activity_group        = ls_role-agr_name
+            IMPORTING
+              message_text          = lv_chk_msg
+              led_color             = lv_chk_color
+              no_authorization_data = lv_chk_noa
+            EXCEPTIONS
+              OTHERS                = 1.
+          IF lv_chk_noa = 'X'.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'NO-AUTH'.
+            ls_res-message = 'Auth fields matched, but role has no active authorization data in SAP (profile skipped).'.
+          ELSEIF lv_chk_color <> 'GREEN'.
+            CLEAR lv_save_err.
+            PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+            IF lv_save_err IS NOT INITIAL.
+              ls_res-status  = gc_status_err.
+              ls_res-action  = 'ERROR'.
+              ls_res-message = lv_save_err.
+            ELSE.
+              PERFORM gen_and_check_role_profile USING    ls_role-agr_name
+                                                 CHANGING lv_gen_subrc
+                                                          lv_gen_err
+                                                          ls_res-profile
+                                                          lv_chk_color
+                                                          lv_chk_msg.
+              ls_res-action = 'UPDATED'.
+              IF lv_chk_color = 'RED'.
+                ls_res-status  = gc_status_err.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Auth fields matched. Profile Red: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+                ls_res-status  = gc_status_warn.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Auth fields matched. Profile warning: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_chk_color = 'GREEN'.
+                ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
+                ls_res-message = |Auth fields matched; regenerated Profile '{ ls_res-profile }' is GREEN.|.
+              ELSE.
+                ls_res-status  = gc_status_warn.
+                ls_res-message = |Auth fields matched. Profile status: { lv_chk_color } { lv_chk_msg }|.
+              ENDIF.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDIF.
       IF lv_skip_cnt > 0.
         ls_res-message = |{ ls_res-message } { lv_skip_cnt } item(s) in CSV skipped (not in role / OrgLvl / TACTZ).|.
       ENDIF.
@@ -1420,6 +1578,453 @@ FORM process_object_update.
 
     APPEND ls_res TO gt_results.
   ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_obj_val_auth
+*&---------------------------------------------------------------------*
+FORM check_obj_val_auth USING    pv_object TYPE xuobject
+                                 pv_field  TYPE xufield
+                                 pv_low    TYPE clike
+                                 pv_high   TYPE clike
+                        CHANGING cv_abort  TYPE abap_bool
+                                 cv_msg    TYPE string.
+  DATA: lv_lo TYPE xuval,
+        lv_hi TYPE xuval.
+
+  CLEAR: cv_abort, cv_msg.
+  lv_lo = COND xuval( WHEN pv_low = ''' ''' OR pv_low = '''''' THEN space ELSE pv_low ).
+  lv_hi = COND xuval( WHEN pv_high = ''' ''' OR pv_high = '''''' THEN space ELSE pv_high ).
+
+  IF pv_object = 'S_TCODE' AND pv_field = 'TCD'.
+    AUTHORITY-CHECK OBJECT 'S_USER_TCD'
+      ID 'TCD' DUMMY.
+    IF sy-subrc <> 0.
+      cv_abort = abap_true.
+      cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field }.|.
+      RETURN.
+    ENDIF.
+    IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo = '*'.
+      AUTHORITY-CHECK OBJECT 'S_USER_TCD'
+        ID 'TCD' FIELD '*'.
+      IF sy-subrc <> 0.
+        cv_abort = abap_true.
+        cv_msg   = |No authorization (S_USER_TCD '*') for { pv_object }-{ pv_field } = '{ pv_low }'.|.
+        RETURN.
+      ENDIF.
+    ELSE.
+      AUTHORITY-CHECK OBJECT 'S_USER_TCD'
+        ID 'TCD' FIELD lv_lo.
+      IF sy-subrc <> 0.
+        cv_abort = abap_true.
+        cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
+        RETURN.
+      ENDIF.
+    ENDIF.
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD pv_object
+      ID 'AUTH_FIELD' FIELD pv_field
+      ID 'AUTH_VALUE' DUMMY.
+    IF sy-subrc <> 0.
+      cv_abort = abap_true.
+      cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field }.|.
+      RETURN.
+    ENDIF.
+    IF pv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+        ID 'OBJECT'     FIELD pv_object
+        ID 'AUTH_FIELD' FIELD pv_field
+        ID 'AUTH_VALUE' FIELD '*'.
+      IF sy-subrc <> 0.
+        cv_abort = abap_true.
+        cv_msg   = |No authorization (S_USER_VAL '*') for interval { pv_object }-{ pv_field } [{ pv_low }-{ pv_high }].|.
+        RETURN.
+      ENDIF.
+    ELSE.
+      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+        ID 'OBJECT'     FIELD pv_object
+        ID 'AUTH_FIELD' FIELD pv_field
+        ID 'AUTH_VALUE' FIELD lv_lo.
+      IF sy-subrc <> 0.
+        cv_abort = abap_true.
+        cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
+        RETURN.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_s_start_auth
+*&---------------------------------------------------------------------*
+FORM check_s_start_auth USING    pv_field  TYPE xufield
+                                 pv_auth   TYPE xuauth
+                                 pt_1251   TYPE ty_t_pt1251
+                                 pt_target TYPE ty_t_role_auth
+                        CHANGING cv_abort  TYPE abap_bool
+                                 cv_msg    TYPE string.
+  DATA: lt_old_pgm TYPE STANDARD TABLE OF xuval,
+        lt_old_typ TYPE STANDARD TABLE OF xuval,
+        lt_old_nam TYPE STANDARD TABLE OF xuval,
+        lt_new_pgm TYPE STANDARD TABLE OF xuval,
+        lt_new_typ TYPE STANDARD TABLE OF xuval,
+        lt_new_nam TYPE STANDARD TABLE OF xuval,
+        lt_add_cur TYPE STANDARD TABLE OF xuval,
+        lt_rem_cur TYPE STANDARD TABLE OF xuval,
+        lt_chk_p   TYPE STANDARD TABLE OF xuval,
+        lt_chk_t   TYPE STANDARD TABLE OF xuval,
+        lt_chk_n   TYPE STANDARD TABLE OF xuval,
+        lv_lo      TYPE xuval,
+        lv_hi      TYPE xuval,
+        lv_chk     TYPE xuval,
+        lv_sta_rc  TYPE sysubrc.
+
+  CLEAR: cv_abort, cv_msg.
+
+  AUTHORITY-CHECK OBJECT 'S_USER_STA'
+    ID 'AUTHPGMID'  DUMMY
+    ID 'AUTHOBJTYP' DUMMY
+    ID 'AUTHOBJNAM' DUMMY.
+  IF sy-subrc <> 0.
+    cv_abort = abap_true.
+    cv_msg   = 'No authorization (S_USER_STA) for S_START.'.
+    RETURN.
+  ENDIF.
+
+  LOOP AT pt_1251 INTO DATA(ls_p)
+    WHERE object = 'S_START' AND auth = pv_auth
+      AND deleted = space AND copied <> 'I'.
+    IF ( ls_p-low IS INITIAL OR ls_p-low = '-1' OR ls_p-low = '$' OR ls_p-low = ''' ''' OR ls_p-low = '''''' )
+       AND ls_p-high IS INITIAL.
+      CONTINUE.
+    ENDIF.
+    lv_lo  = COND xuval( WHEN ls_p-low = ''' ''' OR ls_p-low = '''''' THEN space ELSE ls_p-low ).
+    lv_hi  = COND xuval( WHEN ls_p-high = ''' ''' OR ls_p-high = '''''' THEN space ELSE ls_p-high ).
+    lv_chk = COND xuval( WHEN ls_p-high IS NOT INITIAL AND lv_hi <> lv_lo THEN '*' ELSE lv_lo ).
+    IF lv_chk IS INITIAL.
+      CONTINUE.
+    ENDIF.
+    CASE ls_p-field.
+      WHEN 'AUTHPGMID'.  APPEND lv_chk TO lt_old_pgm.
+      WHEN 'AUTHOBJTYP'. APPEND lv_chk TO lt_old_typ.
+      WHEN 'AUTHOBJNAM'. APPEND lv_chk TO lt_old_nam.
+    ENDCASE.
+  ENDLOOP.
+
+  SORT: lt_old_pgm, lt_old_typ, lt_old_nam.
+  DELETE ADJACENT DUPLICATES FROM: lt_old_pgm, lt_old_typ, lt_old_nam.
+
+  lt_new_pgm = lt_old_pgm.
+  lt_new_typ = lt_old_typ.
+  lt_new_nam = lt_old_nam.
+  CASE pv_field.
+    WHEN 'AUTHPGMID'.  CLEAR lt_new_pgm.
+    WHEN 'AUTHOBJTYP'. CLEAR lt_new_typ.
+    WHEN 'AUTHOBJNAM'. CLEAR lt_new_nam.
+  ENDCASE.
+  LOOP AT pt_target INTO DATA(ls_t).
+    IF ( ls_t-val_low IS INITIAL OR ls_t-val_low = '-1' OR ls_t-val_low = '$'
+         OR ls_t-val_low = ''' ''' OR ls_t-val_low = '''''' )
+       AND ls_t-val_high IS INITIAL.
+      CONTINUE.
+    ENDIF.
+    lv_lo  = COND xuval( WHEN ls_t-val_low = ''' ''' OR ls_t-val_low = '''''' THEN space ELSE ls_t-val_low ).
+    lv_hi  = COND xuval( WHEN ls_t-val_high = ''' ''' OR ls_t-val_high = '''''' THEN space ELSE ls_t-val_high ).
+    lv_chk = COND xuval( WHEN ls_t-val_high IS NOT INITIAL AND lv_hi <> lv_lo THEN '*' ELSE lv_lo ).
+    IF lv_chk IS INITIAL.
+      CONTINUE.
+    ENDIF.
+    CASE pv_field.
+      WHEN 'AUTHPGMID'.  APPEND lv_chk TO lt_new_pgm.
+      WHEN 'AUTHOBJTYP'. APPEND lv_chk TO lt_new_typ.
+      WHEN 'AUTHOBJNAM'. APPEND lv_chk TO lt_new_nam.
+    ENDCASE.
+  ENDLOOP.
+
+  SORT: lt_new_pgm, lt_new_typ, lt_new_nam.
+  DELETE ADJACENT DUPLICATES FROM: lt_new_pgm, lt_new_typ, lt_new_nam.
+
+  DATA: lt_old_cur TYPE STANDARD TABLE OF xuval,
+        lt_new_cur TYPE STANDARD TABLE OF xuval,
+        lv_diff    TYPE xuval.
+
+  CASE pv_field.
+    WHEN 'AUTHPGMID'.
+      lt_old_cur = lt_old_pgm.
+      lt_new_cur = lt_new_pgm.
+    WHEN 'AUTHOBJTYP'.
+      lt_old_cur = lt_old_typ.
+      lt_new_cur = lt_new_typ.
+    WHEN 'AUTHOBJNAM'.
+      lt_old_cur = lt_old_nam.
+      lt_new_cur = lt_new_nam.
+  ENDCASE.
+  LOOP AT lt_new_cur INTO lv_diff.
+    READ TABLE lt_old_cur WITH KEY table_line = lv_diff TRANSPORTING NO FIELDS.
+    IF sy-subrc <> 0.
+      APPEND lv_diff TO lt_add_cur.
+    ENDIF.
+  ENDLOOP.
+  LOOP AT lt_old_cur INTO lv_diff.
+    READ TABLE lt_new_cur WITH KEY table_line = lv_diff TRANSPORTING NO FIELDS.
+    IF sy-subrc <> 0.
+      APPEND lv_diff TO lt_rem_cur.
+    ENDIF.
+  ENDLOOP.
+
+  IF lt_add_cur IS NOT INITIAL.
+    lt_chk_p = lt_new_pgm.
+    lt_chk_t = lt_new_typ.
+    lt_chk_n = lt_new_nam.
+    CASE pv_field.
+      WHEN 'AUTHPGMID'.  lt_chk_p = lt_add_cur.
+      WHEN 'AUTHOBJTYP'. lt_chk_t = lt_add_cur.
+      WHEN 'AUTHOBJNAM'. lt_chk_n = lt_add_cur.
+    ENDCASE.
+    IF lt_chk_p IS INITIAL. APPEND space TO lt_chk_p. ENDIF.
+    IF lt_chk_t IS INITIAL. APPEND space TO lt_chk_t. ENDIF.
+    IF lt_chk_n IS INITIAL. APPEND space TO lt_chk_n. ENDIF.
+
+    LOOP AT lt_chk_p INTO DATA(lv_p).
+      LOOP AT lt_chk_t INTO DATA(lv_t).
+        LOOP AT lt_chk_n INTO DATA(lv_n).
+          PERFORM exec_s_user_sta_check USING lv_p lv_t lv_n CHANGING lv_sta_rc.
+          IF lv_sta_rc <> 0.
+            cv_abort = abap_true.
+            cv_msg   = |No authorization (S_USER_STA) for S_START [{ lv_p }/{ lv_t }/{ lv_n }].|.
+            RETURN.
+          ENDIF.
+        ENDLOOP.
+      ENDLOOP.
+    ENDLOOP.
+  ENDIF.
+
+  IF lt_rem_cur IS NOT INITIAL.
+    lt_chk_p = lt_old_pgm.
+    lt_chk_t = lt_old_typ.
+    lt_chk_n = lt_old_nam.
+    CASE pv_field.
+      WHEN 'AUTHPGMID'.  lt_chk_p = lt_rem_cur.
+      WHEN 'AUTHOBJTYP'. lt_chk_t = lt_rem_cur.
+      WHEN 'AUTHOBJNAM'. lt_chk_n = lt_rem_cur.
+    ENDCASE.
+    IF lt_chk_p IS INITIAL. APPEND space TO lt_chk_p. ENDIF.
+    IF lt_chk_t IS INITIAL. APPEND space TO lt_chk_t. ENDIF.
+    IF lt_chk_n IS INITIAL. APPEND space TO lt_chk_n. ENDIF.
+
+    LOOP AT lt_chk_p INTO lv_p.
+      LOOP AT lt_chk_t INTO lv_t.
+        LOOP AT lt_chk_n INTO lv_n.
+          PERFORM exec_s_user_sta_check USING lv_p lv_t lv_n CHANGING lv_sta_rc.
+          IF lv_sta_rc <> 0.
+            cv_abort = abap_true.
+            cv_msg   = |No authorization (S_USER_STA) to replace S_START [{ lv_p }/{ lv_t }/{ lv_n }].|.
+            RETURN.
+          ENDIF.
+        ENDLOOP.
+      ENDLOOP.
+    ENDLOOP.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form exec_s_user_sta_check
+*&---------------------------------------------------------------------*
+FORM exec_s_user_sta_check USING    iv_p     TYPE xuval
+                                    iv_t     TYPE xuval
+                                    iv_n     TYPE xuval
+                           CHANGING ev_subrc TYPE sysubrc.
+  DATA: lv_p4  TYPE authpgmid,
+        lv_t4  TYPE authobjtyp,
+        lv_n40 TYPE authobjnam.
+
+  IF strlen( condense( CONV string( iv_p ) ) ) > 4 OR strlen( condense( CONV string( iv_t ) ) ) > 4.
+    ev_subrc = 12.
+    RETURN.
+  ENDIF.
+
+  lv_p4  = iv_p.
+  lv_t4  = iv_t.
+  lv_n40 = iv_n.
+
+  IF lv_p4 IS INITIAL AND lv_t4 IS INITIAL AND lv_n40 IS INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  DUMMY
+      ID 'AUTHOBJTYP' DUMMY
+      ID 'AUTHOBJNAM' DUMMY.
+  ELSEIF lv_p4 IS NOT INITIAL AND lv_t4 IS INITIAL AND lv_n40 IS INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  FIELD lv_p4
+      ID 'AUTHOBJTYP' DUMMY
+      ID 'AUTHOBJNAM' DUMMY.
+  ELSEIF lv_p4 IS INITIAL AND lv_t4 IS NOT INITIAL AND lv_n40 IS INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  DUMMY
+      ID 'AUTHOBJTYP' FIELD lv_t4
+      ID 'AUTHOBJNAM' DUMMY.
+  ELSEIF lv_p4 IS INITIAL AND lv_t4 IS INITIAL AND lv_n40 IS NOT INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  DUMMY
+      ID 'AUTHOBJTYP' DUMMY
+      ID 'AUTHOBJNAM' FIELD lv_n40.
+  ELSEIF lv_p4 IS NOT INITIAL AND lv_t4 IS NOT INITIAL AND lv_n40 IS INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  FIELD lv_p4
+      ID 'AUTHOBJTYP' FIELD lv_t4
+      ID 'AUTHOBJNAM' DUMMY.
+  ELSEIF lv_p4 IS NOT INITIAL AND lv_t4 IS INITIAL AND lv_n40 IS NOT INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  FIELD lv_p4
+      ID 'AUTHOBJTYP' DUMMY
+      ID 'AUTHOBJNAM' FIELD lv_n40.
+  ELSEIF lv_p4 IS INITIAL AND lv_t4 IS NOT INITIAL AND lv_n40 IS NOT INITIAL.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  DUMMY
+      ID 'AUTHOBJTYP' FIELD lv_t4
+      ID 'AUTHOBJNAM' FIELD lv_n40.
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'S_USER_STA'
+      ID 'AUTHPGMID'  FIELD lv_p4
+      ID 'AUTHOBJTYP' FIELD lv_t4
+      ID 'AUTHOBJNAM' FIELD lv_n40.
+  ENDIF.
+  ev_subrc = sy-subrc.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_prof_gen_auth
+*&---------------------------------------------------------------------*
+FORM check_prof_gen_auth USING    iv_role TYPE agr_name
+                         CHANGING ev_err  TYPE string.
+  DATA: lt_profs TYPE STANDARD TABLE OF agr_1016-profile,
+        lv_prof  TYPE agr_1016-profile.
+
+  CLEAR ev_err.
+  AUTHORITY-CHECK OBJECT 'S_USER_AGR'
+    ID 'ACT_GROUP' FIELD iv_role
+    ID 'ACTVT'     FIELD '64'.
+  IF sy-subrc <> 0.
+    ev_err = |No profile generation authorization for role '{ iv_role }' (S_USER_AGR, ACTVT 64).|.
+    RETURN.
+  ENDIF.
+
+  SELECT profile FROM agr_1016 WHERE agr_name = @iv_role INTO TABLE @lt_profs.
+  IF sy-subrc = 0 AND lt_profs IS NOT INITIAL.
+    LOOP AT lt_profs INTO lv_prof.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' FIELD lv_prof
+        ID 'ACTVT'   FIELD '02'.
+      IF sy-subrc <> 0.
+        AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+          ID 'PROFILE' FIELD lv_prof
+          ID 'ACTVT'   FIELD '01'.
+      ENDIF.
+      IF sy-subrc <> 0.
+        ev_err = |No authorization for profile '{ lv_prof }' on role '{ iv_role }' (S_USER_PRO).|.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ELSE.
+    SELECT SINGLE profile FROM agr_prof INTO @lv_prof WHERE agr_name = @iv_role.
+    IF sy-subrc = 0 AND lv_prof IS NOT INITIAL.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' FIELD lv_prof
+        ID 'ACTVT'   FIELD '01'.
+      IF sy-subrc <> 0.
+        ev_err = |No authorization to create profile '{ lv_prof }' on role '{ iv_role }' (S_USER_PRO, ACTVT 01).|.
+        RETURN.
+      ENDIF.
+    ELSE.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' DUMMY
+        ID 'ACTVT'   FIELD '01'.
+      IF sy-subrc <> 0.
+        ev_err = |No profile creation authorization (S_USER_PRO, ACTVT 01) for role '{ iv_role }'.|.
+        RETURN.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form gen_and_check_role_profile
+*&---------------------------------------------------------------------*
+FORM gen_and_check_role_profile USING    iv_role      TYPE agr_name
+                                CHANGING ev_gen_subrc TYPE sy-subrc
+                                         ev_gen_err   TYPE string
+                                         ev_profile   TYPE xuprofile
+                                         ev_chk_color TYPE char10
+                                         ev_chk_msg   TYPE c.
+  DATA: lt_bapiret TYPE STANDARD TABLE OF bapiret2.
+  CLEAR: ev_gen_subrc, ev_gen_err, ev_profile, ev_chk_color, ev_chk_msg, lt_bapiret.
+
+  CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+    EXPORTING
+      activity_group        = iv_role
+      fill_orgs_with_star   = space
+      fill_fields_with_star = p_star
+      no_dialog             = 'X'
+      rebuild_auth_data     = space
+      generate_profile      = 'X'
+    IMPORTING
+      return                = lt_bapiret
+    EXCEPTIONS
+      open_auths                     = 1
+      no_auth_for_gen                = 2
+      no_auths                       = 3
+      too_many_auths                 = 4
+      error_when_generating_profile  = 5
+      no_auth_for_auth_maint         = 6
+      no_auth_for_role_change        = 7
+      no_auth_for_prof_creation      = 8
+      error_message                  = 9
+      OTHERS                         = 10.
+  ev_gen_subrc = sy-subrc.
+
+  LOOP AT lt_bapiret INTO DATA(ls_ret) WHERE type CA 'EAX'.
+    IF ev_gen_err IS INITIAL.
+      ev_gen_err = ls_ret-message.
+    ELSE.
+      ev_gen_err = |{ ev_gen_err }; { ls_ret-message }|.
+    ENDIF.
+  ENDLOOP.
+  IF ev_gen_subrc <> 0 AND ev_gen_err IS INITIAL.
+    IF sy-msgid IS NOT INITIAL.
+      MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
+        WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_gen_err.
+    ENDIF.
+    IF ev_gen_err IS INITIAL.
+      ev_gen_err = SWITCH #( ev_gen_subrc
+        WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
+        WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
+        WHEN 3 THEN 'No authorization data found'
+        WHEN 4 THEN 'Too many authorizations for profile'
+        WHEN 6 THEN 'Missing authorization to fill open auth values with "*" (S_USER_VAL)'
+        WHEN 7 THEN 'Missing role change authorization (S_USER_AGR)'
+        WHEN 8 THEN 'Missing profile creation authorization (S_USER_PRO)'
+        ELSE |Profile generation failed (sy-subrc = { ev_gen_subrc })| ).
+    ENDIF.
+  ENDIF.
+
+  IF ev_gen_subrc = 0 AND ev_gen_err IS INITIAL.
+    COMMIT WORK AND WAIT.
+  ELSE.
+    ROLLBACK WORK.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  ENDIF.
+
+  SELECT SINGLE profile FROM agr_1016 INTO @ev_profile
+    WHERE agr_name = @iv_role.
+
+  CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+    EXPORTING
+      activity_group = iv_role
+    IMPORTING
+      message_text   = ev_chk_msg
+      led_color      = ev_chk_color
+    EXCEPTIONS
+      OTHERS         = 1.
 ENDFORM.
 
 *----------------------------------------------------------------------*

@@ -4,7 +4,7 @@
 > **Companion Script**: [`scripts/convert_role_02_derive.py`](../scripts/convert_role_02_derive.py)  
 > **Sample CSV**: [`excel-templates/converted/Template_Role_02_Derived_converted.csv`](../excel-templates/converted/Template_Role_02_Derived_converted.csv)
 
-Automates the batch creation of **Derived Single Roles** from parent **Master Roles** directly from CSV data, links `PARENT_AGR`, inherits menus and authorizations, initializes Organizational Levels to template defaults (`-1`), and compiles runtime profiles.
+Automates the batch creation of **Derived Single Roles** from parent **Master Roles** directly from CSV data, links `PARENT_AGR`, inherits menus and authorizations, fills unmaintained open fields/orgs with `'*'` (or `'-1'` when `p_orgdef = 'X'`), and compiles runtime profiles to **GREEN**.
 
 ---
 
@@ -25,7 +25,7 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
     └─► New Derived Role       :
           1. Create shell (PRGN_RFC_CREATE_AGR_MULTIPLE)
           2. Transfer auths (PRGN_RFC_CREATE_DERIVATION)
-          3. Default Org Levels to '-1' (AGR_1252)
+          3. Unmaintained Org Levels: '*' (if p_star='X') or '-1' (if p_orgdef='X')
           4. Background profile generation (SUPRN_DARK_MANIPULATE_PROFILE)
           5. Report Success ➔ @08@ [OK]
             │
@@ -39,8 +39,8 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
 
 1. **Master Role Integrity Check**: Ensures the parent role exists and is NOT a collective role (`AGR_FLAGS-COLL_AGR = 'X'`).
 2. **Clean Text Maintenance**: Preserves original description formatting while stripping automatic SAP boilerplate comments.
-3. **Strict Org Level & Variable Binding Safeguard**: When inheriting authorizations from the Master Role or updating existing derived roles, all existing Organizational Levels in `AGR_1252` are strictly safeguarded and preserved. In `AGR_1251`, all Org Level fields are automatically ensured to be bound to their respective dynamic variable pointers (`$VARBL`) with Standard status (`MODIFIED = 'S'`, `NEU = 'O'`), preventing any accidental corruption with `'-1'` or Manual (`'U'`) status.
-4. **Optional Unmaintained Org Level Defaulting (`p_orgdef`, Default Unchecked)**: By default, `p_orgdef` is unselected. If explicitly checked, it defaults only unmaintained or newly introduced org levels to `'-1'`.
+3. **Strict Org Level & Variable Binding Safeguard**: When inheriting authorizations from the Master Role or updating existing derived roles, all existing maintained Organizational Levels in `AGR_1252` are strictly safeguarded and preserved. In `AGR_1251`, rebindable Org Level fields are restored to their dynamic variable pointers (`$VARBL`, `MODIFIED = 'S'`, `NEU = 'O'`) while concrete decoupled `'G'/'M'/'U'` overrides and Manual (`'U'`) headers are strictly preserved.
+4. **Open Auths/Orgs Auto-Fill (`p_star = 'X'`) & Optional `'-1'` Override (`p_orgdef`)**: By default, `p_star = 'X'` and `p_orgdef = ' '` — all open non-org authorizations and remaining unmaintained Org Levels default to `'*'` (after SAP standard `S_USER_VAL` `OBJECT = '$ORGVALUE$'` `'*'` checks, excluding critical `$RFC_*` variables) so Derived Roles immediately compile **100% GREEN**. If `p_orgdef = 'X'` is explicitly checked, unmaintained Org Levels default to `'-1'` instead.
 5. **Idempotent Synchronization (`p_upd = 'X'`)**: Re-synchronizes auths from master roles when templates are updated without corrupting child organizational data or variable bindings.
 6. **Two-Way Hotspot Navigation**: Clicking Derived Role or Master Role in ALV opens transaction `PFCG` directly for that role.
 
@@ -54,8 +54,9 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
 | `p_test` | `checkbox` | `'X'` | Simulation mode (test run without writing to DB) |
 | `p_upd` | `checkbox` | `'X'` | Update/synchronize existing derived roles |
 | `p_adjust` | `checkbox` | `'X'` | Adjust authorization data during derivation transfer |
-| `p_orgdef` | `checkbox` | `Space` | Default unmaintained Org Levels to `'-1'` (preserves existing values) |
 | `p_genprf` | `checkbox` | `'X'` | Automatically generate authorization profiles in dark mode |
+| `p_star` | `checkbox` | `'X'` | **Fill Open Auths/Orgs with `*`**: defaults open non-org fields (`AGR_1251`) and unmaintained Org Levels (`AGR_1252`, when `p_orgdef = ' '`) to `'*'` after `S_USER_VAL` check |
+| `p_orgdef` | `checkbox` | `Space` | Default unmaintained Org Levels to `'-1'` instead of `'*'` (preserves existing values) |
 
 ---
 
@@ -64,16 +65,18 @@ Automates the batch creation of **Derived Single Roles** from parent **Master Ro
 | Status Code | GUI Display | Meaning | Action Taken |
 | :--- | :--- | :--- | :--- |
 | **`@08@ [OK]`** | Green LED | Derived role created or updated/synchronized successfully | `CREATED` / `UPDATED` / `SIMULATE` |
-| **`@09@ [WARN]`** | Yellow LED | Role already exists and `p_upd` is unchecked | `SKIPPED` / `SIMULATE` |
-| **`@0A@ [ERR]`** | Red LED | Master role missing/collective, name > 30 chars, or BAPI error | `ERROR` |
+| **`@09@ [WARN]`** | Yellow LED | Role skipped (`p_upd` unchecked), profile/description warning after create/update, or simulation warning | `CREATED` / `UPDATED` / `SKIPPED` / `SIMULATE` |
+| **`@0A@ [ERR]`** | Red LED | Master role missing/collective, name > 30 chars, or BAPI/org-sync error | `ERROR` |
 
 ---
 
 ## 🔧 SAP Function Modules Used
 
+- `PRGN_ACTIVITY_GROUP_ENQUEUE` & `PRGN_ACTIVITY_GROUP_DEQUEUE`: Explicit role locking across org/binding reconciliation (released before dark profile generation).
+- `PRGN_CLEAR_BUFFER`: Clears internal `SAPLPRGN` global buffers before saves and on rollback.
 - `PRGN_RFC_CREATE_AGR_MULTIPLE`: Creates derived role definition with `PARENT_AGR`.
 - `PRGN_RFC_CREATE_DERIVATION`: Inherits menu and authorization data from master role.
-- `PRGN_STRU_SAVE_DEFINITION`: Updates role definition relationships (`PARENT_AGR` reparenting).
+- `PRGN_RFC_DELETE_DERIVATION`: Removes old derivation link prior to reparenting.
 - `PRGN_RFC_CHANGE_TEXTS`: Synchronizes role descriptions and removes boilerplate comments.
 - `PRGN_1252_READ_ORG_LEVELS` & `PRGN_1252_SAVE_ORG_LEVELS`: Reconciles and synchronizes Org Levels in `AGR_1252`.
 - `PRGN_1251_READ_FIELD_VALUES` & `PRGN_1251_SAVE_FIELD_VALUES`: Ensures Org fields in `AGR_1251` are bound to `$VARBL` with Standard status (`MODIFIED = 'S'`).

@@ -7,8 +7,8 @@
 *&   mappings (Master Role, Derived Role, Derived Role Description), validates
 *&   the Master Roles in SAP, creates the Derived Single Roles linked to the
 *&   Master Role (PARENT_AGR), inherits authorization data while strictly
-*&   preserving existing Organizational Levels (optionally defaulting only
-*&   unmaintained levels to '-1'), and generates authorization profiles.
+*&   preserving existing Organizational Levels (filling unmaintained levels with
+*&   '*' when p_star='X', or '-1' when p_orgdef='X'), and compiles profiles.
 *&
 *& File format (CSV .csv):
 *&   Col 1: Master Role             (e.g., Z_FI_PERIOD_CONTROL)
@@ -44,7 +44,7 @@ TYPES: ty_t_agr_1252 TYPE STANDARD TABLE OF agr_1252 WITH DEFAULT KEY.
 
 TYPES: BEGIN OF ty_alv_result,
          status       TYPE char12,     " Status Icon & Code: @08@ [OK], @09@ [WARN], @0A@ [ERR]
-         action       TYPE char12,     " Action: CREATED / UPDATED / SIMULATED / SKIPPED / ERROR
+         action       TYPE char12,     " Action: CREATED / UPDATED / SIMULATE / SKIPPED / ERROR
          derived_role TYPE agr_name,   " Derived Role ID (Hotspot to PFCG)
          derived_desc TYPE agr_title,  " Derived Role Description
          master_role  TYPE agr_name,   " Master Role ID (Hotspot to PFCG)
@@ -75,6 +75,7 @@ SELECTION-SCREEN BEGIN OF BLOCK b_opt WITH FRAME TITLE b_tit2.
               p_upd    TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_adjust TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X',
+              p_star   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_orgdef TYPE abap_bool AS CHECKBOX.
 SELECTION-SCREEN END OF BLOCK b_opt.
 
@@ -90,6 +91,7 @@ INITIALIZATION.
   %_p_upd_%_app_%-text    = 'Update Existing Derived Roles'.
   %_p_adjust_%_app_%-text = 'Adjust Auth from Master Role'.
   %_p_genprf_%_app_%-text = 'Auto-Generate Auth Profiles'.
+  %_p_star_%_app_%-text   = 'Fill Open Auths/Orgs with "*"'.
   %_p_orgdef_%_app_%-text = 'Default Org Levels to "-1"'.
 
 AT SELECTION-SCREEN ON VALUE-REQUEST FOR p_file.
@@ -676,9 +678,15 @@ FORM process_role_derivation.
           ls_res-message = |[Simulated] Role already exists; would be skipped (Update option unselected).|.
         ENDIF.
       ELSE.
-        ls_res-status  = gc_status_ok.
-        ls_res-action  = 'SIMULATE'.
-        ls_res-message = |[Simulated] Role does not exist; would be created & derived from master '{ ls_drv-master_role }'.|.
+        IF p_adjust = abap_false AND p_genprf = abap_true.
+          ls_res-status  = gc_status_warn.
+          ls_res-action  = 'SIMULATE'.
+          ls_res-message = |[Simulated] Role does not exist; would create from '{ ls_drv-master_role }' without auth transfer (profile gen will warn: no auth data).|.
+        ELSE.
+          ls_res-status  = gc_status_ok.
+          ls_res-action  = 'SIMULATE'.
+          ls_res-message = |[Simulated] Role does not exist; would be created & derived from master '{ ls_drv-master_role }'.|.
+        ENDIF.
       ENDIF.
 
       SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
@@ -975,6 +983,8 @@ FORM process_role_derivation.
         PERFORM restore_and_sync_org_levels USING ls_drv-derived_role ls_drv-master_role lt_orig_child_orgs
                                             CHANGING lv_org_err.
         IF lv_org_err IS NOT INITIAL.
+          SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
+            WHERE agr_name = ls_drv-derived_role.
           ls_res-status  = gc_status_err.
           ls_res-action  = 'ERROR'.
           ls_res-message = lv_org_err.
@@ -994,46 +1004,9 @@ FORM process_role_derivation.
 
         " 6. Regenerate profile after Org Levels are properly restored
         IF p_genprf = abap_true.
-          CLEAR lt_bapiret.
-          CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
-            EXPORTING
-              activity_group        = ls_drv-derived_role
-              fill_orgs_with_star   = space
-              fill_fields_with_star = space
-              no_dialog             = 'X'
-              rebuild_auth_data     = space
-              generate_profile      = 'X'
-            IMPORTING
-              return                = lt_bapiret
-            EXCEPTIONS
-              open_auths                     = 1
-              no_auth_for_gen                = 2
-              no_auths                       = 3
-              too_many_auths                 = 4
-              error_when_generating_profile  = 5
-              OTHERS                         = 6.
-          lv_gen_subrc = sy-subrc.
-          PERFORM format_bapi_message USING lt_bapiret CHANGING lv_gen_err.
-          IF lv_gen_subrc <> 0 AND lv_gen_err IS INITIAL.
-            IF sy-msgid IS NOT INITIAL.
-              MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
-                WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_gen_err.
-            ENDIF.
-            IF lv_gen_err IS INITIAL.
-              lv_gen_err = SWITCH #( lv_gen_subrc
-                WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
-                WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
-                WHEN 3 THEN 'No authorization data found'
-                WHEN 4 THEN 'Too many authorizations for profile'
-                ELSE |Profile generation failed (sy-subrc = { lv_gen_subrc })| ).
-            ENDIF.
-          ENDIF.
-          IF lv_gen_subrc = 0 AND lv_gen_err IS INITIAL.
-            COMMIT WORK AND WAIT.
-          ELSE.
-            ROLLBACK WORK.
-            CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-          ENDIF.
+          PERFORM gen_derived_role_profile USING    ls_drv-derived_role
+                                           CHANGING lv_gen_subrc
+                                                    lv_gen_err.
         ENDIF.
 
         IF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL OR lv_desc_warn IS NOT INITIAL.
@@ -1053,6 +1026,10 @@ FORM process_role_derivation.
           ls_res-message = |Derived role updated & synchronized from master '{ ls_drv-master_role }'. Org levels preserved.|.
           IF p_orgdef = abap_true.
             ls_res-message = |{ ls_res-message } Unmaintained org levels defaulted to '-1'.|.
+          ELSEIF p_star = abap_true AND p_genprf = abap_true.
+            ls_res-message = |{ ls_res-message } Open auths/unmaintained orgs filled with '*'.|.
+          ELSEIF p_star = abap_true.
+            ls_res-message = |{ ls_res-message } Unmaintained orgs filled with '*'.|.
           ENDIF.
         ENDIF.
       ENDIF.
@@ -1155,55 +1132,20 @@ FORM process_role_derivation.
           PERFORM restore_and_sync_org_levels USING ls_drv-derived_role ls_drv-master_role lt_orig_child_orgs
                                               CHANGING lv_org_err.
           IF lv_org_err IS NOT INITIAL.
+            SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
+              WHERE agr_name = ls_drv-derived_role.
             ls_res-status  = gc_status_err.
             ls_res-action  = 'ERROR'.
-            ls_res-message = lv_org_err.
+            ls_res-message = |{ lv_org_err } (Note: derived role shell and master link already committed in AGR_DEFINE.){ COND string( WHEN lv_desc_warn IS NOT INITIAL THEN | Description warning: { lv_desc_warn }| ELSE `` ) }|.
             APPEND ls_res TO gt_results.
             CONTINUE.
           ENDIF.
         ENDIF.
 
         IF p_genprf = abap_true.
-          CLEAR lt_bapiret.
-          CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
-            EXPORTING
-              activity_group        = ls_drv-derived_role
-              fill_orgs_with_star   = space
-              fill_fields_with_star = space
-              no_dialog             = 'X'
-              rebuild_auth_data     = space
-              generate_profile      = 'X'
-            IMPORTING
-              return                = lt_bapiret
-            EXCEPTIONS
-              open_auths                     = 1
-              no_auth_for_gen                = 2
-              no_auths                       = 3
-              too_many_auths                 = 4
-              error_when_generating_profile  = 5
-              OTHERS                         = 6.
-          lv_gen_subrc = sy-subrc.
-          PERFORM format_bapi_message USING lt_bapiret CHANGING lv_gen_err.
-          IF lv_gen_subrc <> 0 AND lv_gen_err IS INITIAL.
-            IF sy-msgid IS NOT INITIAL.
-              MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
-                WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_gen_err.
-            ENDIF.
-            IF lv_gen_err IS INITIAL.
-              lv_gen_err = SWITCH #( lv_gen_subrc
-                WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
-                WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
-                WHEN 3 THEN 'No authorization data found'
-                WHEN 4 THEN 'Too many authorizations for profile'
-                ELSE |Profile generation failed (sy-subrc = { lv_gen_subrc })| ).
-            ENDIF.
-          ENDIF.
-          IF lv_gen_subrc = 0 AND lv_gen_err IS INITIAL.
-            COMMIT WORK AND WAIT.
-          ELSE.
-            ROLLBACK WORK.
-            CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-          ENDIF.
+          PERFORM gen_derived_role_profile USING    ls_drv-derived_role
+                                           CHANGING lv_gen_subrc
+                                                    lv_gen_err.
         ENDIF.
 
         IF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL OR lv_desc_warn IS NOT INITIAL.
@@ -1226,6 +1168,10 @@ FORM process_role_derivation.
           ENDIF.
           IF p_orgdef = abap_true.
             ls_res-message = |{ ls_res-message } Org levels defaulted to '-1'.|.
+          ELSEIF p_star = abap_true AND p_genprf = abap_true.
+            ls_res-message = |{ ls_res-message } Open auths/unmaintained orgs filled with '*'.|.
+          ELSEIF p_star = abap_true AND p_adjust = abap_true.
+            ls_res-message = |{ ls_res-message } Unmaintained orgs filled with '*'.|.
           ENDIF.
         ENDIF.
       ENDIF.
@@ -1323,23 +1269,85 @@ FORM format_bapi_message USING    it_bapiret TYPE bapiret2_t
 ENDFORM.
 
 *&---------------------------------------------------------------------*
+*& Form gen_derived_role_profile
+*&---------------------------------------------------------------------*
+FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
+                              CHANGING ev_gen_subrc TYPE sy-subrc
+                                       ev_gen_err   TYPE string.
+  DATA: lt_bapiret       TYPE STANDARD TABLE OF bapiret2,
+        lv_fill_org_star TYPE abap_bool.
+
+  CLEAR: ev_gen_subrc, ev_gen_err, lt_bapiret.
+  lv_fill_org_star = COND #( WHEN p_star = abap_true AND p_orgdef = abap_false
+                             THEN abap_true ELSE abap_false ).
+
+  CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+    EXPORTING
+      activity_group        = iv_role
+      fill_orgs_with_star   = lv_fill_org_star
+      fill_fields_with_star = p_star
+      no_dialog             = 'X'
+      rebuild_auth_data     = space
+      generate_profile      = 'X'
+    IMPORTING
+      return                = lt_bapiret
+    EXCEPTIONS
+      open_auths                     = 1
+      no_auth_for_gen                = 2
+      no_auths                       = 3
+      too_many_auths                 = 4
+      error_when_generating_profile  = 5
+      no_auth_for_auth_maint         = 6
+      no_auth_for_role_change        = 7
+      no_auth_for_prof_creation      = 8
+      error_message                  = 9
+      OTHERS                         = 10.
+  ev_gen_subrc = sy-subrc.
+  PERFORM format_bapi_message USING lt_bapiret CHANGING ev_gen_err.
+  IF ev_gen_subrc <> 0 AND ev_gen_err IS INITIAL.
+    IF sy-msgid IS NOT INITIAL.
+      MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
+        WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_gen_err.
+    ENDIF.
+    IF ev_gen_err IS INITIAL.
+      ev_gen_err = SWITCH #( ev_gen_subrc
+        WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
+        WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
+        WHEN 3 THEN 'No authorization data found'
+        WHEN 4 THEN 'Too many authorizations for profile'
+        WHEN 6 THEN 'Missing authorization to fill open values with "*" (S_USER_VAL)'
+        WHEN 7 THEN 'Missing role change authorization (S_USER_AGR)'
+        WHEN 8 THEN 'Missing profile creation authorization (S_USER_PRO)'
+        ELSE |Profile generation failed (sy-subrc = { ev_gen_subrc })| ).
+    ENDIF.
+  ENDIF.
+  IF ev_gen_subrc = 0 AND ev_gen_err IS INITIAL.
+    COMMIT WORK AND WAIT.
+  ELSE.
+    ROLLBACK WORK.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
 *& Form restore_and_sync_org_levels
 *&---------------------------------------------------------------------*
 * Restores and synchronizes Organizational Levels for Derived Roles:
 * 1. First cleans AGR_1251 $VARBL bindings (S) so new org variables appear.
 * 2. Preserves existing maintained values in AGR_1252.
-* 3. For unmaintained org levels: '-1' if p_orgdef = 'X', else empty.
+* 3. For unmaintained org levels: '-1' if p_orgdef='X', '*' if p_star='X', else empty.
 *&---------------------------------------------------------------------*
 FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
                                           iv_master    TYPE agr_name
                                           it_orig_orgs TYPE ty_t_agr_1252
                                  CHANGING ev_err       TYPE string.
-  DATA: lt_cur_orgs   TYPE STANDARD TABLE OF pt1252,
-        lt_dist_vars  TYPE STANDARD TABLE OF agval,
-        lt_role_vars  TYPE STANDARD TABLE OF agval,
-        lt_mast_vars  TYPE STANDARD TABLE OF agval,
-        lt_final_orgs TYPE STANDARD TABLE OF pt1252,
-        lv_comp_note  TYPE string.
+  DATA: lt_cur_orgs     TYPE STANDARD TABLE OF pt1252,
+        lt_dist_vars    TYPE STANDARD TABLE OF agval,
+        lt_role_vars    TYPE STANDARD TABLE OF agval,
+        lt_mast_vars    TYPE STANDARD TABLE OF agval,
+        lt_final_orgs   TYPE STANDARD TABLE OF pt1252,
+        lv_comp_note    TYPE string,
+        lv_star_auth_ok TYPE abap_bool.
 
   CLEAR: lt_cur_orgs, lt_dist_vars, lt_role_vars, lt_mast_vars,
          lt_final_orgs, lv_comp_note, ev_err.
@@ -1399,14 +1407,17 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     RETURN.
   ENDIF.
 
-  " Unconditionally union org variables from AGR_1252, active AGR_1251, and Master AGR_1252
-  LOOP AT lt_cur_orgs INTO DATA(ls_cv).
-    APPEND ls_cv-varbl TO lt_dist_vars.
-  ENDLOOP.
-
+  " Unconditionally union org variables from AGR_1252, active AGR_1251, and Master AGR_1252 (valid USORG only)
   IF gt_usorg_map IS INITIAL.
     SELECT * FROM usorg INTO TABLE @gt_usorg_map.
   ENDIF.
+
+  LOOP AT lt_cur_orgs INTO DATA(ls_cv).
+    READ TABLE gt_usorg_map TRANSPORTING NO FIELDS WITH KEY varbl = ls_cv-varbl.
+    IF sy-subrc = 0.
+      APPEND ls_cv-varbl TO lt_dist_vars.
+    ENDIF.
+  ENDLOOP.
 
   SELECT DISTINCT f~low FROM agr_1251 AS f
     INNER JOIN agr_1250 AS h
@@ -1441,7 +1452,8 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     DATA(lv_found_maint) = abap_false.
     LOOP AT it_orig_orgs INTO DATA(ls_orig)
       WHERE varbl = lv_varbl
-        AND ( low IS NOT INITIAL OR high IS NOT INITIAL ).
+        AND ( ( low IS NOT INITIAL AND low <> '-1' AND low <> '$' )
+              OR high IS NOT INITIAL ).
       lv_found_maint = abap_true.
       APPEND VALUE pt1252(
         varbl = ls_orig-varbl
@@ -1453,11 +1465,44 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     IF lv_found_maint = abap_false.
       IF p_orgdef = abap_true.
         APPEND VALUE pt1252( varbl = lv_varbl low = '-1' high = space ) TO lt_final_orgs.
+      ELSEIF p_star = abap_true.
+        IF lv_varbl = '$RFC_SYSID' OR lv_varbl = '$RFC_CLIENT' OR lv_varbl = '$RFC_USER'.
+          APPEND VALUE pt1252( varbl = lv_varbl low = space high = space ) TO lt_final_orgs.
+        ELSE.
+          lv_star_auth_ok = abap_true.
+          DATA(lv_org_chk_fld) = COND xuvariable(
+            WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$'
+            THEN lv_varbl+1 ELSE lv_varbl ).
+          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+            ID 'OBJECT'     FIELD '$ORGVALUE$'
+            ID 'AUTH_FIELD' FIELD lv_org_chk_fld
+            ID 'AUTH_VALUE' FIELD '*'.
+          IF sy-subrc <> 0.
+            lv_star_auth_ok = abap_false.
+            ev_err = |No S_USER_VAL '*' auth for $ORGVALUE$/{ lv_org_chk_fld } ({ lv_varbl }) on '{ iv_role }'.|.
+            EXIT.
+          ENDIF.
+          APPEND VALUE pt1252( varbl = lv_varbl low = '*' high = space ) TO lt_final_orgs.
+        ENDIF.
       ELSE.
         APPEND VALUE pt1252( varbl = lv_varbl low = space high = space ) TO lt_final_orgs.
       ENDIF.
     ENDIF.
   ENDLOOP.
+
+  IF ev_err IS NOT INITIAL.
+    PERFORM compensate_restore_child_orgs USING iv_role abap_true it_orig_orgs
+                                          CHANGING lv_comp_note.
+    IF lv_comp_note IS NOT INITIAL.
+      ev_err = |{ ev_err } { lv_comp_note }|.
+    ENDIF.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING
+        activity_group = iv_role
+      EXCEPTIONS
+        OTHERS         = 0.
+    RETURN.
+  ENDIF.
 
   SORT lt_final_orgs BY varbl low high.
   DELETE ADJACENT DUPLICATES FROM lt_final_orgs COMPARING varbl low high.
@@ -2016,5 +2061,122 @@ FORM compensate_restore_child_orgs USING    iv_role        TYPE agr_name
         activity_group = iv_role
       EXCEPTIONS
         OTHERS         = 0.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form revert_derived_parent
+*&---------------------------------------------------------------------*
+FORM revert_derived_parent USING    iv_derived   TYPE agr_name
+                                    iv_curr_par  TYPE agr_name
+                                    it_orig_orgs TYPE ty_t_agr_1252
+                           CHANGING cv_rev_note  TYPE string.
+  DATA: lv_rev_comp    TYPE string,
+        lv_db_par      TYPE agr_name,
+        lt_rev_del_ret TYPE STANDARD TABLE OF bapiret2,
+        lv_rev_del_rc  TYPE sy-subrc,
+        lv_rev_del_err TYPE abap_bool,
+        lv_rev_del_msg TYPE string,
+        lt_rev_ret     TYPE STANDARD TABLE OF bapiret2,
+        lv_rev_ok      TYPE char01,
+        lv_rev_adj_ok  TYPE char01,
+        lv_rev_rc      TYPE sy-subrc,
+        lv_rev_err     TYPE abap_bool,
+        lv_rev_msg     TYPE string.
+
+  CLEAR: cv_rev_note, lv_rev_comp, lv_db_par, lt_rev_del_ret, lv_rev_del_rc,
+         lv_rev_del_err, lv_rev_del_msg, lt_rev_ret, lv_rev_ok, lv_rev_adj_ok,
+         lv_rev_rc, lv_rev_err, lv_rev_msg.
+
+  SELECT SINGLE parent_agr FROM agr_define INTO @lv_db_par
+    WHERE agr_name = @iv_derived.
+
+  IF lv_db_par IS NOT INITIAL AND lv_db_par <> iv_curr_par.
+    CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'
+      EXPORTING
+        role          = iv_derived
+        no_dialog     = 'X'
+      TABLES
+        return        = lt_rev_del_ret
+      EXCEPTIONS
+        error_message = 98
+        OTHERS        = 99.
+    lv_rev_del_rc  = sy-subrc.
+    lv_rev_del_err = xsdbool( lv_rev_del_rc <> 0 ).
+    LOOP AT lt_rev_del_ret INTO DATA(ls_rdel_chk) WHERE type CA 'EAX'.
+      lv_rev_del_err = abap_true.
+      EXIT.
+    ENDLOOP.
+    IF lv_rev_del_err = abap_true.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      PERFORM format_bapi_message USING lt_rev_del_ret CHANGING lv_rev_del_msg.
+      cv_rev_note = | CRITICAL: Rollback delete derivation from '{ lv_db_par }' failed (rc={ lv_rev_del_rc }): { lv_rev_del_msg }|.
+    ELSE.
+      COMMIT WORK AND WAIT.
+    ENDIF.
+  ENDIF.
+
+  IF lv_rev_del_err = abap_false.
+    CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
+      EXPORTING
+        role            = iv_derived
+        parent_role     = iv_curr_par
+        adjust_auths    = 'X'
+        profile_gen     = space
+        no_dialog       = 'X'
+      IMPORTING
+        derivation_ok   = lv_rev_ok
+        adjust_auths_ok = lv_rev_adj_ok
+      TABLES
+        return          = lt_rev_ret
+      EXCEPTIONS
+        error_message   = 98
+        OTHERS          = 99.
+    lv_rev_rc  = sy-subrc.
+    lv_rev_err = xsdbool( lv_rev_rc <> 0 OR lv_rev_ok <> 'Y' OR lv_rev_adj_ok <> 'Y' ).
+    LOOP AT lt_rev_ret INTO DATA(ls_rev_chk) WHERE type CA 'EAX'.
+      lv_rev_err = abap_true.
+      EXIT.
+    ENDLOOP.
+    IF lv_rev_err = abap_true.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      CLEAR: lt_rev_ret, lv_rev_ok.
+      CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
+        EXPORTING
+          role          = iv_derived
+          parent_role   = iv_curr_par
+          adjust_auths  = space
+          profile_gen   = space
+          no_dialog     = 'X'
+        IMPORTING
+          derivation_ok = lv_rev_ok
+        TABLES
+          return        = lt_rev_ret
+        EXCEPTIONS
+          error_message = 98
+          OTHERS        = 99.
+      lv_rev_rc  = sy-subrc.
+      lv_rev_err = xsdbool( lv_rev_rc <> 0 OR lv_rev_ok <> 'Y' ).
+      LOOP AT lt_rev_ret INTO ls_rev_chk WHERE type CA 'EAX'.
+        lv_rev_err = abap_true.
+        EXIT.
+      ENDLOOP.
+    ENDIF.
+    IF lv_rev_err = abap_true.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      PERFORM format_bapi_message USING lt_rev_ret CHANGING lv_rev_msg.
+      cv_rev_note = | CRITICAL: Rollback to '{ iv_curr_par }' failed (rc={ lv_rev_rc }, ok={ lv_rev_ok }): { lv_rev_msg }|.
+    ELSE.
+      COMMIT WORK AND WAIT.
+      PERFORM compensate_restore_child_orgs USING iv_derived abap_false it_orig_orgs
+                                            CHANGING lv_rev_comp.
+      cv_rev_note = | Reverted parent link back to '{ iv_curr_par }'.|.
+      IF lv_rev_comp IS NOT INITIAL.
+        cv_rev_note = |{ cv_rev_note } { lv_rev_comp }|.
+      ENDIF.
+    ENDIF.
   ENDIF.
 ENDFORM.

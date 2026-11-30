@@ -26,7 +26,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
     │
     └─► If OBJECT & FIELD Exist in Role:
           ├─► Compare current value via PRGN_1251_READ_FIELD_VALUES
-          ├─► Save updated LOW / HIGH via PRGN_1251_SAVE_FIELD_VALUES & PRGN_UPDATE_DATABASE
+          ├─► Save updated LOW / HIGH & node status via PRGN_1251_SAVE_FIELD_VALUES, PRGN_1250_SAVE_AUTH_DATA & PRGN_UPDATE_DATABASE
           ├─► Set Role Timestamp (PRGN_SET_ACTGROUP_TIMESTAMP)
           ├─► Dark Profile Generation (SUPRN_DARK_MANIPULATE_PROFILE)
           └─► Status Verification (PRGN_CHECK_PROFILE_STATUS)
@@ -52,16 +52,18 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 3. **Dual-Value Support (Low & High Values)**:
    - Standard 4-column CSV format: `Role,object-field,value-low,value-high`.
    - Accommodates single values (where `value-high` is empty) and explicit intervals/ranges (`value-low` and `value-high`).
-   - Backwards compatible with 3-column CSV (`Role,object-field,value`) where intervals (`LOW - HIGH` or `LOW:HIGH`) are automatically split.
-4. **PFCG Consistency & Audit Readiness**:
-   - Updates modified authorization entries with `MODIFIED = 'G'` (Changed/Maintained status) and `NEU = 'O'`, updates parent `AGR_1250` nodes (`'S'` -> `'G'`), restores Org bindings in `AGR_1251`, and records timestamp via `PRGN_SET_ACTGROUP_TIMESTAMP`.
-4. **Dark Profile Compilation**:
-   - Automatically compiles and generates the authorization profile in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`).
-5. **Interactive ALV Grid**:
+   - Backwards compatible with 3-column CSV (`Role,object-field,value`) where `LOW - HIGH` intervals are automatically split (`:` is intentionally not split to preserve paths/URLs/times).
+4. **PFCG Consistency, SAP Authority Matrix & Audit Readiness**:
+   - Assigns uniform field status `MODIFIED = 'G'` (**Maintained**, filling open/blank `'S'`/`'G'` fields), `'M'` (**Changed**, overriding populated `'S'`/`'M'` fields across all target rows so SAP `LSUPRNF22` preserves `AGR_1250-MODIFIED = 'M'`), or `'U'` (**Manual**, preserving `'U'` headers and field flags) and `NEU = 'O'`, updating `AGR_1250` nodes and recording timestamps via `PRGN_SET_ACTGROUP_TIMESTAMP`.
+   - Enforces SAP-standard authority checks across both new added and old deleted/replaced values: `S_USER_TCD` (`TCD`) for `S_TCODE-TCD`, `S_USER_STA` (`AUTHPGMID`/`AUTHOBJTYP`/`AUTHOBJNAM`) for `S_START`, `S_USER_VAL` for all other objects, plus pre-flight `S_USER_AGR` (`64`) and `S_USER_PRO` before committing when `p_genprf = 'X'`.
+5. **Dark Profile Compilation & Open Field Fill (`p_star = 'X'`)**:
+   - Automatically compiles the authorization profile in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` so untouched open fields fill with `'*'` for **100% GREEN** profiles (even Master Roles with `'-1'` orgs compile GREEN unless `AGR_1252` contains genuinely blank rows).
+   - **UP-TO-DATE Profile Recovery**: When field values already match the CSV (`UP-TO-DATE`), automatically detects non-GREEN profiles with active authorization data (`no_authorization_data <> 'X'`) in both Simulation and Live runs when `p_genprf = 'X'` and compiles them to GREEN.
+6. **Interactive ALV Grid**:
    - Detailed status reporting showing:
-     - `Auth File Items`: Total lines in CSV for this role.
-     - `Updated Fields`: Number of fields successfully updated.
-     - `Skipped Items`: Number of object-fields skipped because they do not belong to the role.
+     - `File Items Cnt` (`AUTH_FILE_CNT`): Total lines in CSV for this role.
+     - `Updated Fields` (`AUTH_UPD_CNT`): Number of fields successfully updated.
+     - `Skipped Items` (`AUTH_SKIP_CNT`): Number of object-fields skipped (not in role / Org Level / invalid `TACTZ`).
      - `Updated Details` & `Skipped Details`: Explicit itemized summaries.
      - Single-click hotspot drill-down into transaction `PFCG`.
 
@@ -72,10 +74,11 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 | Parameter | Type | Default | Description |
 | :--- | :---: | :---: | :--- |
 | `p_file` | File Path | - | Path to input CSV file (`..._03b_Auth_Objects_converted.csv`) |
-| `rb_sync` | Radio | `'X'` | **Two-Way Synchronize (Replace Field Values with CSV)** |
-| `rb_app` | Radio | `' '` | **Append Only (Add New Values, Keep Existing Values)** |
 | `p_test` | Checkbox | `'X'` | Simulation mode: parses file and validates against SAP data without modifying database |
 | `p_genprf` | Checkbox | `'X'` | Automatically regenerate authorization profiles upon successful update |
+| `p_star` | Checkbox | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) with `'*'` during dark profile generation so roles finish GREEN |
+| `rb_sync` | Radio | `'X'` | **Two-Way Synchronize (Replace Field Values with CSV)** |
+| `rb_app` | Radio | `' '` | **Append Only (Add New Values, Keep Existing Values)** |
 
 ---
 
@@ -98,8 +101,10 @@ Z_FI_JOURNAL_POST_1000,C_PROJ_VNR-PS_VERNR,00000000,00000080
 
 ## 🔧 SAP Function Modules Used
 
-- `PRGN_1251_READ_FIELD_VALUES`: Reads active authorization fields into internal buffer.
-- `PRGN_1251_SAVE_FIELD_VALUES`: Updates modified fields via standard PFCG engine.
+- `PRGN_ACTIVITY_GROUP_ENQUEUE` & `PRGN_ACTIVITY_GROUP_DEQUEUE`: Explicit role locking around field reads and writes.
+- `PRGN_CLEAR_BUFFER`: Clears internal `SAPLPRGN` global buffers before saves and on rollback.
+- `PRGN_1250_READ_AUTH_DATA` & `PRGN_1250_SAVE_AUTH_DATA`: Reads and aligns authorization instance status flags (`AGR_1250`).
+- `PRGN_1251_READ_FIELD_VALUES` & `PRGN_1251_SAVE_FIELD_VALUES`: Reads and updates active authorization fields (`AGR_1251`).
 - `PRGN_UPDATE_DATABASE`: Flushes PFCG buffers to database with audit change documents.
 - `PRGN_SET_ACTGROUP_TIMESTAMP`: Updates role modification timestamp.
 - `SUPRN_DARK_MANIPULATE_PROFILE`: Recompiles authorization profile in dark mode.
@@ -111,6 +116,6 @@ Z_FI_JOURNAL_POST_1000,C_PROJ_VNR-PS_VERNR,00000000,00000080
 
 ```bash
 npm run deploy:role:03b
-# or deploy both 03a and 03b together:
+# or deploy 03a, 03b, and 03c together:
 npm run deploy:role:03
 ```

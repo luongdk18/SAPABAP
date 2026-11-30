@@ -61,6 +61,12 @@ TYPES: BEGIN OF ty_parent_err,
          err_msg    TYPE string,
        END OF ty_parent_err.
 
+TYPES: BEGIN OF ty_invalid_item,
+         agr_name TYPE string,
+         item     TYPE string,
+         reason   TYPE string,
+       END OF ty_invalid_item.
+
 TYPES: BEGIN OF ty_role_org,
          agr_name TYPE agr_name,
          varbl    TYPE agval,
@@ -108,7 +114,8 @@ DATA: gv_agr_sel         TYPE agr_name,
       gt_checked_parents TYPE HASHED TABLE OF agr_name WITH UNIQUE KEY table_line,
       gt_healed_parents  TYPE HASHED TABLE OF agr_name WITH UNIQUE KEY table_line,
       gt_parent_errors   TYPE HASHED TABLE OF ty_parent_err WITH UNIQUE KEY parent_agr,
-      gt_oversized_roles TYPE STANDARD TABLE OF string.
+      gt_oversized_roles TYPE STANDARD TABLE OF string,
+      gt_invalid_items   TYPE STANDARD TABLE OF ty_invalid_item.
 
 *----------------------------------------------------------------------*
 * 2. SELECTION SCREEN
@@ -129,6 +136,7 @@ SELECTION-SCREEN BEGIN OF BLOCK b_opt WITH FRAME TITLE b_tit2.
   SELECTION-SCREEN ULINE.
   PARAMETERS: p_test   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X',
+              p_star   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_astnon TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_fix51  TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_parhea TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
@@ -150,11 +158,15 @@ INITIALIZATION.
   %_rb_app_%_app_%-text   = 'Append Only (Keep Existing)'.
   %_p_test_%_app_%-text   = 'Simulation (Test Run)'.
   %_p_genprf_%_app_%-text = 'Regenerate Auth Profiles'.
+  %_p_star_%_app_%-text   = 'Fill Open Fields with "*"'.
   %_p_astnon_%_app_%-text = 'Default Unlisted Orgs to *'.
   %_p_fix51_%_app_%-text  = 'Restore Variables in AGR_1251'.
   %_p_parhea_%_app_%-text = 'Auto-Heal Parent Master Role'.
 
 AT SELECTION-SCREEN OUTPUT.
+  IF rb_m_fix = abap_true.
+    p_fix51 = abap_true.
+  ENDIF.
   LOOP AT SCREEN.
     IF rb_m_csv = abap_true.
       IF screen-name CS 'S_ROLE'.
@@ -368,10 +380,8 @@ FORM read_csv_file USING iv_file       TYPE localfile
 
   CLEAR lv_line_idx.
   LOOP AT lt_file_records INTO lv_line.
-    lv_line_idx = lv_line_idx + 1.
-
-    " Strip UTF-8 BOM (U+FEFF) on line 1 if present (e.g. Excel UTF-8 CSV)
-    IF lv_line_idx = 1 AND lv_line IS NOT INITIAL AND lv_line(1) = lv_utf8_bom.
+    " Strip UTF-8 BOM (U+FEFF) on physical line 1 if present (e.g. Excel UTF-8 CSV)
+    IF sy-tabix = 1 AND lv_line IS NOT INITIAL AND lv_line(1) = lv_utf8_bom.
       SHIFT lv_line LEFT BY 1 PLACES.
     ENDIF.
 
@@ -380,6 +390,7 @@ FORM read_csv_file USING iv_file       TYPE localfile
     IF lv_line IS INITIAL.
       CONTINUE.
     ENDIF.
+    lv_line_idx = lv_line_idx + 1.
 
     IF lv_delim_set = abap_false.
       PERFORM detect_csv_delimiter USING lv_line CHANGING lv_file_delim.
@@ -542,14 +553,21 @@ FORM parse_csv_line USING    iv_line  TYPE string
   ENDIF.
   IF lines( lt_tokens ) >= 3.
     DATA(lv_trim_col3) = condense( lt_tokens[ 3 ] ).
-    IF lv_trim_col3 = ''' ''' OR lv_trim_col3 = '''  '''.
+    IF lv_trim_col3 = ''' ''' OR lv_trim_col3 = '''  '''
+       OR lv_trim_col3 = '''   ''' OR lv_trim_col3 = ''''''.
       ev_col3 = ''' '''.
     ELSE.
       ev_col3 = lv_trim_col3.
     ENDIF.
   ENDIF.
   IF lines( lt_tokens ) >= 4.
-    ev_col4 = condense( lt_tokens[ 4 ] ).
+    DATA(lv_trim_col4) = condense( lt_tokens[ 4 ] ).
+    IF lv_trim_col4 = ''' ''' OR lv_trim_col4 = '''  '''
+       OR lv_trim_col4 = '''   ''' OR lv_trim_col4 = ''''''.
+      ev_col4 = ''' '''.
+    ELSE.
+      ev_col4 = lv_trim_col4.
+    ENDIF.
   ENDIF.
 ENDFORM.
 
@@ -559,6 +577,7 @@ ENDFORM.
 FORM aggregate_input_data.
   DATA: lv_role_raw TYPE string,
         lv_role     TYPE agr_name,
+        lv_var_str  TYPE string,
         lv_var      TYPE agval,
         lv_low_str  TYPE string,
         lv_high_str TYPE string,
@@ -567,7 +586,7 @@ FORM aggregate_input_data.
         lv_alpha_10 TYPE c LENGTH 10,
         ls_role_ent TYPE ty_role_entry.
 
-  CLEAR: gt_roles, gt_role_orgs, gt_oversized_roles.
+  CLEAR: gt_roles, gt_role_orgs, gt_oversized_roles, gt_invalid_items.
 
   LOOP AT gt_raw_rows INTO DATA(ls_raw).
     lv_role_raw = to_upper( condense( ls_raw-col1 ) ).
@@ -585,21 +604,35 @@ FORM aggregate_input_data.
     ENDIF.
 
     lv_role     = lv_role_raw.
-    lv_var      = to_upper( condense( ls_raw-col2 ) ).
+    lv_var_str  = to_upper( condense( ls_raw-col2 ) ).
     lv_low_str  = condense( ls_raw-col3 ).
     lv_high_str = condense( ls_raw-col4 ).
 
-    IF lv_var IS INITIAL.
+    IF lv_var_str IS INITIAL.
       CONTINUE.
     ENDIF.
 
     " Ensure Org Variable has leading '$' (e.g. BUKRS -> $BUKRS)
-    IF lv_var(1) NE '$'.
-      lv_var = '$' && lv_var.
+    IF lv_var_str(1) NE '$'.
+      lv_var_str = '$' && lv_var_str.
     ENDIF.
 
+    IF strlen( lv_var_str ) > 40.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_var_str TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_var_str
+          reason   = |Org Level variable exceeds SAP 40-char limit: '{ lv_var_str }'. Skipped.|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+    lv_var = lv_var_str.
+
     " Preserve valid empty/space value ' ' or strip Excel formula wrapping
-    IF lv_low_str = ''' ''' OR lv_low_str = '''  ''' OR lv_low_str = '''   '''.
+    IF lv_low_str = ''' ''' OR lv_low_str = '''  '''
+       OR lv_low_str = '''   ''' OR lv_low_str = ''''''.
       lv_low_str = ''' '''.
     ELSEIF lv_low_str CP '="*"' OR lv_low_str CP '=*'.
       REPLACE FIRST OCCURRENCE OF '="' IN lv_low_str WITH ''.
@@ -608,7 +641,8 @@ FORM aggregate_input_data.
       lv_low_str = condense( lv_low_str ).
     ENDIF.
 
-    IF lv_high_str = ''' ''' OR lv_high_str = '''  ''' OR lv_high_str = '''   '''.
+    IF lv_high_str = ''' ''' OR lv_high_str = '''  '''
+       OR lv_high_str = '''   ''' OR lv_high_str = ''''''.
       lv_high_str = ''' '''.
     ELSEIF lv_high_str CP '="*"' OR lv_high_str CP '=*'.
       REPLACE FIRST OCCURRENCE OF '="' IN lv_high_str WITH ''.
@@ -657,6 +691,22 @@ FORM aggregate_input_data.
       ENDIF.
     ENDIF.
 
+    IF strlen( lv_low_str ) > 40 OR strlen( lv_high_str ) > 40.
+      DATA(lv_len_rng) = COND string(
+        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+        ELSE lv_low_str ).
+      DATA(lv_len_key) = |{ lv_var_str }={ lv_len_rng }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_len_key TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_len_key
+          reason   = |Org value exceeds SAP 40-char limit for '{ lv_var_str }'. Skipped.|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
     lv_low  = lv_low_str.
     lv_high = lv_high_str.
 
@@ -699,7 +749,7 @@ FORM collect_repair_roles.
         lv_role_raw TYPE string,
         lv_role     TYPE agr_name.
 
-  CLEAR: gt_roles, gt_raw_rows, gt_oversized_roles.
+  CLEAR: gt_roles, gt_raw_rows, gt_oversized_roles, gt_invalid_items.
 
   IF s_role[] IS NOT INITIAL.
     SELECT agr_name FROM agr_define
@@ -792,6 +842,15 @@ FORM process_org_update.
     APPEND ls_res TO gt_results.
   ENDLOOP.
 
+  LOOP AT gt_invalid_items INTO DATA(ls_bad_org).
+    CLEAR ls_res.
+    ls_res-status   = gc_status_err.
+    ls_res-action   = 'ERROR'.
+    ls_res-agr_name = ls_bad_org-agr_name.
+    ls_res-message  = ls_bad_org-reason.
+    APPEND ls_res TO gt_results.
+  ENDLOOP.
+
   LOOP AT gt_roles INTO DATA(ls_role).
     DATA: lv_heal_read_err TYPE string,
           lv_widened_vars  TYPE string.
@@ -842,6 +901,16 @@ FORM process_org_update.
     ENDIF.
 
     ls_res-parent_agr = lv_parent_chk.
+
+    DATA(lv_is_master_role) = abap_false.
+    IF lv_parent_chk IS INITIAL.
+      SELECT SINGLE agr_name FROM agr_define INTO @DATA(lv_ch_chk1)
+        WHERE parent_agr = @ls_role-agr_name.
+      IF sy-subrc = 0.
+        lv_is_master_role = abap_true.
+      ENDIF.
+    ENDIF.
+    DATA(lv_allow_org_star) = xsdbool( lv_is_master_role = abap_false ).
 
     SELECT SINGLE text FROM agr_texts INTO @ls_res-role_desc
       WHERE agr_name = @ls_role-agr_name AND spras = @sy-langu AND line = '00000'.
@@ -897,8 +966,9 @@ FORM process_org_update.
     ENDIF.
 
     " 4. Analyze / Heal Org Variable Bindings in Memory (AGR_1251 / AGR_1250)
-    DATA lt_newly_bound1 TYPE ty_t_var_objfld.
-    CLEAR lt_newly_bound1.
+    DATA: lt_newly_bound1  TYPE ty_t_var_objfld,
+          lt_replaced_vals1 TYPE ty_t_pt1252.
+    CLEAR: lt_newly_bound1, lt_replaced_vals1.
     IF p_fix51 = abap_true.
       PERFORM analyze_and_heal_1251_1250 USING    ls_role-agr_name
                                          CHANGING lt_pt1251_fix
@@ -909,7 +979,8 @@ FORM process_org_update.
                                                   lv_fixed_auths
                                                   lv_heal_det
                                                   lv_heal_read_err
-                                                  lt_newly_bound1.
+                                                  lt_newly_bound1
+                                                  lt_replaced_vals1.
       IF lv_heal_read_err IS NOT INITIAL.
         IF lv_enq_held = abap_true.
           CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -939,9 +1010,7 @@ FORM process_org_update.
         ORDER BY counter.
     ENDIF.
 
-    " Collect ONLY $VARBLs from ACTIVE AGR_1250 headers + build active (object, field, varbl) catalog
-    DATA lt_var_objflds TYPE ty_t_var_objfld.
-    CLEAR lt_var_objflds.
+    " Collect ONLY $VARBLs from ACTIVE AGR_1250 headers
     IF p_fix51 = abap_true AND lt_pt1251_fix IS NOT INITIAL.
       TYPES: BEGIN OF ty_act_k1,
                object TYPE xuobject,
@@ -958,58 +1027,44 @@ FORM process_org_update.
           CONTINUE.
         ENDIF.
         READ TABLE gt_usorg_map INTO DATA(ls_uo_m1) WITH TABLE KEY field = ls_mem_51-field.
-        IF sy-subrc = 0 AND ls_uo_m1-varbl IS NOT INITIAL.
-          INSERT VALUE ty_var_objfld(
-            object = ls_mem_51-object field = ls_mem_51-field varbl = ls_uo_m1-varbl )
-            INTO TABLE lt_var_objflds.
-          IF ls_mem_51-low = ls_uo_m1-varbl AND ls_mem_51-high IS INITIAL.
-            APPEND ls_mem_51-low TO lt_auth_vars.
-          ENDIF.
+        IF sy-subrc = 0 AND ls_uo_m1-varbl IS NOT INITIAL
+           AND ls_mem_51-low = ls_uo_m1-varbl AND ls_mem_51-high IS INITIAL.
+          APPEND ls_mem_51-low TO lt_auth_vars.
         ENDIF.
       ENDLOOP.
     ELSE.
-      SELECT DISTINCT f~object, f~field, u~varbl, f~low, f~high
+      SELECT DISTINCT u~varbl
         FROM agr_1251 AS f
         INNER JOIN agr_1250 AS h
           ON  h~agr_name = f~agr_name
           AND h~object   = f~object
           AND h~auth     = f~auth
         INNER JOIN usorg AS u
-          ON u~field = f~field
+          ON  u~field = f~field
+          AND u~varbl = f~low
         INTO TABLE @DATA(lt_db_org_refs1)
         WHERE f~agr_name = @ls_role-agr_name
+          AND f~high     = @space
           AND f~deleted  = @space AND f~copied <> 'I'
           AND h~deleted  = @space AND h~copied <> 'I'.
-      LOOP AT lt_db_org_refs1 INTO DATA(ls_dr1).
-        INSERT VALUE ty_var_objfld(
-          object = ls_dr1-object field = ls_dr1-field varbl = ls_dr1-varbl )
-          INTO TABLE lt_var_objflds.
-        IF ls_dr1-low = ls_dr1-varbl AND ls_dr1-high IS INITIAL.
-          APPEND ls_dr1-low TO lt_auth_vars.
-        ENDIF.
-      ENDLOOP.
+      APPEND LINES OF lt_db_org_refs1 TO lt_auth_vars.
     ENDIF.
     IF lv_parent_chk IS NOT INITIAL.
-      SELECT DISTINCT f~object, f~field, u~varbl, f~low, f~high
+      SELECT DISTINCT u~varbl
         FROM agr_1251 AS f
         INNER JOIN agr_1250 AS h
           ON  h~agr_name = f~agr_name
           AND h~object   = f~object
           AND h~auth     = f~auth
         INNER JOIN usorg AS u
-          ON u~field = f~field
+          ON  u~field = f~field
+          AND u~varbl = f~low
         INTO TABLE @DATA(lt_db_par_refs1)
         WHERE f~agr_name = @lv_parent_chk
+          AND f~high     = @space
           AND f~deleted  = @space AND f~copied <> 'I'
           AND h~deleted  = @space AND h~copied <> 'I'.
-      LOOP AT lt_db_par_refs1 INTO DATA(ls_dpr1).
-        INSERT VALUE ty_var_objfld(
-          object = ls_dpr1-object field = ls_dpr1-field varbl = ls_dpr1-varbl )
-          INTO TABLE lt_var_objflds.
-        IF ls_dpr1-low = ls_dpr1-varbl AND ls_dpr1-high IS INITIAL.
-          APPEND ls_dpr1-low TO lt_auth_vars.
-        ENDIF.
-      ENDLOOP.
+      APPEND LINES OF lt_db_par_refs1 TO lt_auth_vars.
     ENDIF.
     SORT lt_auth_vars.
     DELETE ADJACENT DUPLICATES FROM lt_auth_vars.
@@ -1045,13 +1100,15 @@ FORM process_org_update.
     ls_res-orgs_skip_cnt = lv_skip_cnt.
 
     " Role has no Org Levels at all
-    IF lt_all_vars IS INITIAL AND lv_fix_1251 = abap_false AND lv_fix_1250 = abap_false.
+    IF lt_all_vars IS INITIAL AND lt_curr_1252 IS INITIAL
+       AND lv_fix_1251 = abap_false AND lv_fix_1250 = abap_false.
       IF lv_enq_held = abap_true.
         CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
           EXPORTING
             activity_group = ls_role-agr_name
           EXCEPTIONS
             OTHERS         = 0.
+        lv_enq_held = abap_false.
       ENDIF.
       ls_res-status       = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
       ls_res-action       = 'UP-TO-DATE'.
@@ -1063,14 +1120,87 @@ FORM process_org_update.
       ENDIF.
       SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
         WHERE agr_name = @ls_role-agr_name.
+      IF p_genprf = abap_true.
+        DATA lv_noa1 TYPE char01.
+        CLEAR: lv_chk_color, lv_chk_msg, lv_noa1.
+        CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+          EXPORTING
+            activity_group        = ls_role-agr_name
+          IMPORTING
+            message_text          = lv_chk_msg
+            led_color             = lv_chk_color
+            no_authorization_data = lv_noa1
+          EXCEPTIONS
+            OTHERS                = 1.
+        IF lv_noa1 = 'X'.
+          ls_res-status  = gc_status_warn.
+          ls_res-action  = 'NO-AUTH'.
+          ls_res-message = 'Role has no Org Levels and no active authorization data in SAP (profile skipped).'.
+          IF lv_skip_cnt > 0.
+            ls_res-message = |{ ls_res-message } { lv_skip_cnt } CSV Org Level(s) skipped (not in role).|.
+          ENDIF.
+        ELSEIF lv_chk_color <> 'GREEN'.
+          IF p_test = abap_true.
+            ls_res-action  = 'SIMULATE'.
+            ls_res-message = |[Simulated] Role has no Org Levels; profile status is { lv_chk_color } - would { COND string( WHEN p_star = abap_true THEN `fill open auths with '*' and ` ELSE `` ) }regenerate profile.|.
+            IF lv_skip_cnt > 0.
+              ls_res-message = |{ ls_res-message } { lv_skip_cnt } CSV Org Level(s) skipped (not in role).|.
+            ENDIF.
+          ELSE.
+            CLEAR lv_save_err.
+            PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+            IF lv_save_err IS NOT INITIAL.
+              ls_res-status  = gc_status_err.
+              ls_res-action  = 'ERROR'.
+              ls_res-message = lv_save_err.
+            ELSE.
+              PERFORM save_and_generate_role USING    ls_role-agr_name
+                                                      lt_pt1251_fix
+                                                      lt_pt1250_fix
+                                                      lt_pt1252
+                                                      abap_false
+                                                      abap_false
+                                                      abap_false
+                                                      abap_true
+                                                      abap_false
+                                             CHANGING lv_enq_ok
+                                                      lv_save_err
+                                                      lv_gen_subrc
+                                                      lv_gen_err
+                                                      ls_res-profile
+                                                      lv_chk_color
+                                                      lv_chk_msg.
+              ls_res-action = 'UPDATED'.
+              IF lv_chk_color = 'RED'.
+                ls_res-status  = gc_status_err.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Role has no Org Levels. Profile Red: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+                ls_res-status  = gc_status_warn.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Role has no Org Levels. Profile warning: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_chk_color = 'GREEN'.
+                ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
+                ls_res-message = |Role has no Org Levels; regenerated Profile '{ ls_res-profile }' is GREEN.|.
+              ELSE.
+                ls_res-status  = gc_status_warn.
+                ls_res-message = |Role has no Org Levels. Profile status: { lv_chk_color } { lv_chk_msg }|.
+              ENDIF.
+            ENDIF.
+            IF lv_skip_cnt > 0.
+              ls_res-message = |{ ls_res-message } { lv_skip_cnt } CSV Org Level(s) skipped (not in role).|.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDIF.
       PERFORM append_parent_heal_note USING lv_parent_chk p_test lv_par_err CHANGING ls_res-status ls_res-message.
       APPEND ls_res TO gt_results.
       CONTINUE.
     ENDIF.
 
     " 7. Build Target Org Levels Table (PT1252) supporting Two-Way Sync vs Append Only
-    "    D3 rule: Derived Roles (lv_parent_chk IS NOT INITIAL) default unlisted/empty orgs to '*'
-    "    when p_astnon = 'X'; Master/non-derived Roles (lv_parent_chk IS INITIAL) ALWAYS get '-1'!
+    "    D3/D4 rule: Derived & Standalone Single Roles default unlisted/empty orgs to '*'
+    "    when p_astnon = 'X' (except critical $RFC_*); Master Roles ALWAYS get '-1'!
     DATA(lv_sval_err1) = ``.
     LOOP AT lt_all_vars INTO DATA(lv_varbl).
       DATA: lt_file_orgs   TYPE STANDARD TABLE OF ty_role_org,
@@ -1089,6 +1219,7 @@ FORM process_org_update.
         APPEND ls_cm TO lt_curr_maint.
       ENDLOOP.
 
+      DATA(lv_is_crit1) = xsdbool( lv_varbl = '$RFC_SYSID' OR lv_varbl = '$RFC_CLIENT' OR lv_varbl = '$RFC_USER' ).
       IF lt_file_orgs IS NOT INITIAL.
         " Variable is present in CSV
         IF rb_app = abap_true AND lt_curr_maint IS NOT INITIAL.
@@ -1119,8 +1250,8 @@ FORM process_org_update.
         ENDLOOP.
 
       ELSEIF rb_sync = abap_true.
-        " Two-Way Sync Mode: unlisted Org Level -> '*' ONLY on Derived Roles (D3), '-1' on Master/non-derived
-        IF p_astnon = abap_true AND lv_parent_chk IS NOT INITIAL.
+        " Two-Way Sync Mode: unlisted -> '*' on Derived/Standalone (if p_astnon & non-critical), else parent/space or '-1' on Master
+        IF p_astnon = abap_true AND lv_allow_org_star = abap_true AND lv_is_crit1 = abap_false.
           APPEND VALUE pt1252( varbl = lv_varbl low = '*' high = space ) TO lt_var_target.
           IF lt_curr_maint IS NOT INITIAL
              AND NOT ( lines( lt_curr_maint ) = 1 AND lt_curr_maint[ 1 ]-low = '*' AND lt_curr_maint[ 1 ]-high IS INITIAL ).
@@ -1131,7 +1262,8 @@ FORM process_org_update.
           DATA: lv_has_par_sync TYPE abap_bool.
           CLEAR lv_has_par_sync.
           LOOP AT lt_parent_1252 INTO DATA(ls_ps)
-            WHERE varbl = lv_varbl AND low IS NOT INITIAL AND low <> '$'.
+            WHERE varbl = lv_varbl
+              AND ( ( low IS NOT INITIAL AND low <> '$' AND low <> '-1' ) OR high IS NOT INITIAL ).
             lv_has_par_sync = abap_true.
             APPEND VALUE pt1252( varbl = lv_varbl low = ls_ps-low high = ls_ps-high ) TO lt_var_target.
             IF ls_ps-low = '*' AND lt_curr_maint IS NOT INITIAL
@@ -1141,57 +1273,72 @@ FORM process_org_update.
             ENDIF.
           ENDLOOP.
           IF lv_has_par_sync = abap_false.
-            APPEND VALUE pt1252( varbl = lv_varbl low = '-1' high = space ) TO lt_var_target.
+            APPEND VALUE pt1252(
+              varbl = lv_varbl
+              low   = COND agval( WHEN lv_is_master_role = abap_true THEN '-1' ELSE space )
+              high  = space ) TO lt_var_target.
           ENDIF.
         ENDIF.
 
       ELSE.
-        " Append Mode: unlisted Org Level -> keep existing maintained values; default empty to '*' on Derived (D3) or '-1'
+        " Append Mode: unlisted Org Level -> keep existing maintained; empty -> '*' on Derived/Standalone (if p_astnon) or parent/'-1'
         IF lt_curr_maint IS NOT INITIAL.
           lv_keep_cnt = lv_keep_cnt + 1.
           LOOP AT lt_curr_maint INTO DATA(ls_ck).
             APPEND VALUE pt1252( varbl = lv_varbl low = ls_ck-low high = ls_ck-high ) TO lt_var_target.
           ENDLOOP.
-        ELSEIF p_astnon = abap_true AND lv_parent_chk IS NOT INITIAL.
+        ELSEIF p_astnon = abap_true AND lv_allow_org_star = abap_true AND lv_is_crit1 = abap_false.
           APPEND VALUE pt1252( varbl = lv_varbl low = '*' high = space ) TO lt_var_target.
         ELSE.
           DATA: lv_has_par_app TYPE abap_bool.
           CLEAR lv_has_par_app.
           LOOP AT lt_parent_1252 INTO DATA(ls_pa)
-            WHERE varbl = lv_varbl AND low IS NOT INITIAL AND low <> '$'.
+            WHERE varbl = lv_varbl
+              AND ( ( low IS NOT INITIAL AND low <> '$' AND low <> '-1' ) OR high IS NOT INITIAL ).
             lv_has_par_app = abap_true.
             APPEND VALUE pt1252( varbl = lv_varbl low = ls_pa-low high = ls_pa-high ) TO lt_var_target.
           ENDLOOP.
           IF lv_has_par_app = abap_false.
-            APPEND VALUE pt1252( varbl = lv_varbl low = '-1' high = space ) TO lt_var_target.
+            APPEND VALUE pt1252(
+              varbl = lv_varbl
+              low   = COND agval( WHEN lv_is_master_role = abap_true THEN '-1' ELSE space )
+              high  = space ) TO lt_var_target.
           ENDIF.
         ENDIF.
       ENDIF.
 
-      " Deduplicate target rows for this variable & verify S_USER_VAL for newly added/defaulted values
+      " Deduplicate target rows for this variable & verify S_USER_VAL for added AND replaced/deleted values
       SORT lt_var_target BY varbl low high.
       DELETE ADJACENT DUPLICATES FROM lt_var_target COMPARING varbl low high.
 
       LOOP AT lt_var_target INTO DATA(ls_vt_auth).
         READ TABLE lt_curr_maint WITH KEY low = ls_vt_auth-low high = ls_vt_auth-high
           TRANSPORTING NO FIELDS.
-        IF sy-subrc <> 0.
+        IF sy-subrc <> 0 OR line_exists( lt_newly_bound1[ varbl = ls_vt_auth-varbl ] ).
           PERFORM check_org_s_user_val USING ls_vt_auth-varbl
                                              ls_vt_auth-low
                                              ls_vt_auth-high
-                                             lt_var_objflds
-                                       CHANGING lv_sval_err1.
-        ELSEIF line_exists( lt_newly_bound1[ varbl = ls_vt_auth-varbl ] ).
-          PERFORM check_org_s_user_val USING ls_vt_auth-varbl
-                                             ls_vt_auth-low
-                                             ls_vt_auth-high
-                                             lt_newly_bound1
                                        CHANGING lv_sval_err1.
         ENDIF.
         IF lv_sval_err1 IS NOT INITIAL.
           EXIT.
         ENDIF.
       ENDLOOP.
+      IF lv_sval_err1 IS INITIAL.
+        LOOP AT lt_curr_maint INTO DATA(ls_cm_del).
+          READ TABLE lt_var_target WITH KEY low = ls_cm_del-low high = ls_cm_del-high
+            TRANSPORTING NO FIELDS.
+          IF sy-subrc <> 0.
+            PERFORM check_org_s_user_val USING ls_cm_del-varbl
+                                               ls_cm_del-low
+                                               ls_cm_del-high
+                                         CHANGING lv_sval_err1.
+            IF lv_sval_err1 IS NOT INITIAL.
+              EXIT.
+            ENDIF.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
       IF lv_sval_err1 IS NOT INITIAL.
         EXIT.
       ENDIF.
@@ -1230,6 +1377,19 @@ FORM process_org_update.
         ENDIF.
       ENDIF.
     ENDLOOP.
+
+    " Verify S_USER_VAL for replaced concrete AGR_1251 org overrides
+    IF lv_sval_err1 IS INITIAL AND lt_replaced_vals1 IS NOT INITIAL.
+      LOOP AT lt_replaced_vals1 INTO DATA(ls_rep1).
+        PERFORM check_org_s_user_val USING ls_rep1-varbl
+                                           ls_rep1-low
+                                           ls_rep1-high
+                                     CHANGING lv_sval_err1.
+        IF lv_sval_err1 IS NOT INITIAL.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
 
     IF lv_sval_err1 IS NOT INITIAL.
       IF lv_enq_held = abap_true.
@@ -1281,6 +1441,32 @@ FORM process_org_update.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'UP-TO-DATE'.
         ls_res-message = |[Simulated] All { lines( lt_pt1252 ) } Org Level(s) already up-to-date.|.
+        IF p_genprf = abap_true.
+          DATA(lv_sim_skip1) = xsdbool( lv_is_master_role = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
+          IF lv_sim_skip1 = abap_false.
+            DATA: lv_sim_col1 TYPE char10,
+                  lv_sim_msg1 TYPE char200,
+                  lv_sim_noa1 TYPE char01.
+            CLEAR: lv_sim_col1, lv_sim_msg1, lv_sim_noa1.
+            CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+              EXPORTING
+                activity_group        = ls_role-agr_name
+              IMPORTING
+                message_text          = lv_sim_msg1
+                led_color             = lv_sim_col1
+                no_authorization_data = lv_sim_noa1
+              EXCEPTIONS
+                OTHERS                = 1.
+            IF lv_sim_noa1 = 'X'.
+              ls_res-status  = gc_status_warn.
+              ls_res-action  = 'NO-AUTH'.
+              ls_res-message = |[Simulated] Org Levels up-to-date, but role has no active authorization data (profile skipped).|.
+            ELSEIF lv_sim_col1 <> 'GREEN'.
+              ls_res-action  = 'SIMULATE'.
+              ls_res-message = |[Simulated] Org Levels match; profile status is { lv_sim_col1 } - would { COND string( WHEN p_star = abap_true THEN `fill open auths with '*' and ` ELSE `` ) }regenerate profile.|.
+            ENDIF.
+          ENDIF.
+        ENDIF.
       ENDIF.
       IF lv_skip_cnt > 0.
         IF ls_res-status = gc_status_ok.
@@ -1295,75 +1481,92 @@ FORM process_org_update.
 
     " 9. Real Execution (Strict Enqueue -> Save -> Timestamp -> Commit -> Dequeue -> GenProfile)
     IF lv_needs_save = abap_true.
-      DATA(lv_skip_m_gen) = xsdbool( lv_parent_chk IS INITIAL AND line_exists( lt_pt1252[ low = '-1' ] ) ).
+      DATA(lv_skip_m_gen) = xsdbool( lv_is_master_role = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
       DATA(lv_eff_genprf) = COND abap_bool( WHEN p_genprf = abap_true AND lv_skip_m_gen = abap_false
                                             THEN abap_true ELSE abap_false ).
 
-      PERFORM save_and_generate_role USING    ls_role-agr_name
-                                              lt_pt1251_fix
-                                              lt_pt1250_fix
-                                              lt_pt1252
-                                              lv_fix_1251
-                                              lv_fix_1250
-                                              lv_any_1252_chg
-                                              lv_eff_genprf
-                                              lv_enq_held
-                                     CHANGING lv_enq_ok
-                                              lv_save_err
-                                              lv_gen_subrc
-                                              lv_gen_err
-                                              ls_res-profile
-                                              lv_chk_color
-                                              lv_chk_msg.
-
-      IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+      CLEAR lv_save_err.
+      IF lv_eff_genprf = abap_true.
+        PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+      ENDIF.
+      IF lv_save_err IS NOT INITIAL.
+        IF lv_enq_held = abap_true.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+            EXPORTING
+              activity_group = ls_role-agr_name
+            EXCEPTIONS
+              OTHERS         = 0.
+        ENDIF.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
         ls_res-message = lv_save_err.
-      ELSEIF lv_eff_genprf = abap_true.
-        IF lv_chk_color = 'RED'.
-          ls_res-status  = gc_status_err.
-          ls_res-action  = 'WARNING'.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
-        ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
-          ls_res-status  = gc_status_warn.
-          ls_res-action  = 'UPDATED'.
-          ls_res-message = |Saved { lines( lt_pt1252 ) } Org Level(s). Profile generation issue: { lv_gen_err } { lv_chk_msg }|.
-        ELSEIF lv_chk_color = 'GREEN'.
-          ls_res-status  = gc_status_ok.
-          ls_res-action  = 'UPDATED'.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) ({ lv_file_upd_cnt } from CSV). Profile '{ ls_res-profile }' is GREEN.|.
-        ELSEIF lv_chk_color = 'YELLOW'.
-          ls_res-status  = gc_status_warn.
-          ls_res-action  = 'UPDATED'.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile Yellow: { lv_chk_msg }|.
-        ELSE.
-          ls_res-status  = gc_status_ok.
-          ls_res-action  = 'UPDATED'.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile status: { lv_chk_color } { lv_chk_msg }|.
-        ENDIF.
       ELSE.
-        ls_res-status  = gc_status_ok.
-        ls_res-action  = 'UPDATED'.
-        IF lv_skip_m_gen = abap_true AND p_genprf = abap_true.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) on Master Role (unmaintained '-1' orgs: profile generation skipped).|.
-        ELSE.
-          ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) ({ lv_file_upd_cnt } from CSV). Profile regeneration skipped.|.
-        ENDIF.
-      ENDIF.
+        PERFORM save_and_generate_role USING    ls_role-agr_name
+                                                lt_pt1251_fix
+                                                lt_pt1250_fix
+                                                lt_pt1252
+                                                lv_fix_1251
+                                                lv_fix_1250
+                                                lv_any_1252_chg
+                                                lv_eff_genprf
+                                                lv_enq_held
+                                       CHANGING lv_enq_ok
+                                                lv_save_err
+                                                lv_gen_subrc
+                                                lv_gen_err
+                                                ls_res-profile
+                                                lv_chk_color
+                                                lv_chk_msg.
 
-      IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL.
-        IF lv_fix_1251 = abap_true OR lv_fix_1250 = abap_true.
-          ls_res-message = |{ ls_res-message } Healed { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) to Standard.|.
+        IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+          ls_res-status  = gc_status_err.
+          ls_res-action  = 'ERROR'.
+          ls_res-message = lv_save_err.
+        ELSEIF lv_eff_genprf = abap_true.
+          IF lv_chk_color = 'RED'.
+            ls_res-status  = gc_status_err.
+            ls_res-action  = 'WARNING'.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
+          ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'WARNING'.
+            ls_res-message = |Saved { lines( lt_pt1252 ) } Org Level(s). Profile generation issue: { lv_gen_err } { lv_chk_msg }|.
+          ELSEIF lv_chk_color = 'GREEN'.
+            ls_res-status  = gc_status_ok.
+            ls_res-action  = 'UPDATED'.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) ({ lv_file_upd_cnt } from CSV). Profile '{ ls_res-profile }' is GREEN.|.
+          ELSEIF lv_chk_color = 'YELLOW'.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'UPDATED'.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile Yellow: { lv_chk_msg }|.
+          ELSE.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'UPDATED'.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s). Profile status: { lv_chk_color } { lv_chk_msg }|.
+          ENDIF.
+        ELSE.
+          ls_res-status  = gc_status_ok.
+          ls_res-action  = 'UPDATED'.
+          IF lv_skip_m_gen = abap_true AND p_genprf = abap_true.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) on Master Role (blank orgs: profile generation skipped).|.
+          ELSE.
+            ls_res-message = |Maintained { lines( lt_pt1252 ) } Org Level(s) ({ lv_file_upd_cnt } from CSV). Profile regeneration skipped.|.
+          ENDIF.
         ENDIF.
-        IF lv_widened_vars IS NOT INITIAL.
-          IF ls_res-status = gc_status_ok.
+
+        IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL.
+          IF lv_fix_1251 = abap_true OR lv_fix_1250 = abap_true.
+            ls_res-message = |{ ls_res-message } Healed { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) to Standard.|.
+          ENDIF.
+          IF lv_widened_vars IS NOT INITIAL.
+            IF ls_res-status = gc_status_ok.
+              ls_res-status = gc_status_warn.
+            ENDIF.
+            ls_res-message = |{ ls_res-message } WARNING: Unlisted restricted org(s) [{ lv_widened_vars }] widened to '*'.|.
+          ENDIF.
+          IF lv_skip_cnt > 0 AND ls_res-status = gc_status_ok.
             ls_res-status = gc_status_warn.
           ENDIF.
-          ls_res-message = |{ ls_res-message } WARNING: Unlisted restricted org(s) [{ lv_widened_vars }] widened to '*'.|.
-        ENDIF.
-        IF lv_skip_cnt > 0 AND ls_res-status = gc_status_ok.
-          ls_res-status = gc_status_warn.
         ENDIF.
       ENDIF.
       IF lv_skip_cnt > 0.
@@ -1376,12 +1579,75 @@ FORM process_org_update.
             activity_group = ls_role-agr_name
           EXCEPTIONS
             OTHERS         = 0.
+        lv_enq_held = abap_false.
       ENDIF.
       SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
         WHERE agr_name = @ls_role-agr_name.
       ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
       ls_res-action  = 'UP-TO-DATE'.
       ls_res-message = |All { lines( lt_pt1252 ) } Org Level(s) already up-to-date.|.
+      IF p_genprf = abap_true.
+        DATA(lv_skip_m_utd) = xsdbool( lv_is_master_role = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
+        IF lv_skip_m_utd = abap_false.
+          DATA lv_noa_u1 TYPE char01.
+          CLEAR: lv_chk_color, lv_chk_msg, lv_noa_u1.
+          CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+            EXPORTING
+              activity_group        = ls_role-agr_name
+            IMPORTING
+              message_text          = lv_chk_msg
+              led_color             = lv_chk_color
+              no_authorization_data = lv_noa_u1
+            EXCEPTIONS
+              OTHERS                = 1.
+          IF lv_noa_u1 = 'X'.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'NO-AUTH'.
+            ls_res-message = |Org Levels up-to-date, but role has no active authorization data in SAP (profile skipped).|.
+          ELSEIF lv_chk_color <> 'GREEN'.
+            CLEAR lv_save_err.
+            PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+            IF lv_save_err IS NOT INITIAL.
+              ls_res-status  = gc_status_err.
+              ls_res-action  = 'ERROR'.
+              ls_res-message = lv_save_err.
+            ELSE.
+              PERFORM save_and_generate_role USING    ls_role-agr_name
+                                                      lt_pt1251_fix
+                                                      lt_pt1250_fix
+                                                      lt_pt1252
+                                                      abap_false
+                                                      abap_false
+                                                      abap_false
+                                                      abap_true
+                                                      abap_false
+                                             CHANGING lv_enq_ok
+                                                      lv_save_err
+                                                      lv_gen_subrc
+                                                      lv_gen_err
+                                                      ls_res-profile
+                                                      lv_chk_color
+                                                      lv_chk_msg.
+              ls_res-action = 'UPDATED'.
+              IF lv_chk_color = 'RED'.
+                ls_res-status  = gc_status_err.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Org Levels matched. Profile Red: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+                ls_res-status  = gc_status_warn.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Org Levels matched. Profile warning: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_chk_color = 'GREEN'.
+                ls_res-status  = COND #( WHEN lv_skip_cnt > 0 THEN gc_status_warn ELSE gc_status_ok ).
+                ls_res-message = |Org Levels matched; regenerated Profile '{ ls_res-profile }' is GREEN.|.
+              ELSE.
+                ls_res-status  = gc_status_warn.
+                ls_res-message = |Org Levels matched. Profile status: { lv_chk_color } { lv_chk_msg }|.
+              ENDIF.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDIF.
       IF lv_skip_cnt > 0.
         ls_res-message = |{ ls_res-message } { lv_skip_cnt } CSV Org Level(s) skipped (not in role).|.
       ENDIF.
@@ -1504,6 +1770,16 @@ FORM process_repair_only.
 
     ls_res-parent_agr = lv_parent_chk.
 
+    DATA(lv_is_master_role2) = abap_false.
+    IF lv_parent_chk IS INITIAL.
+      SELECT SINGLE agr_name FROM agr_define INTO @DATA(lv_ch_chk2)
+        WHERE parent_agr = @ls_role-agr_name.
+      IF sy-subrc = 0.
+        lv_is_master_role2 = abap_true.
+      ENDIF.
+    ENDIF.
+    DATA(lv_allow_org_star2) = xsdbool( lv_is_master_role2 = abap_false ).
+
     SELECT SINGLE text FROM agr_texts INTO @ls_res-role_desc
       WHERE agr_name = @ls_role-agr_name AND spras = @sy-langu AND line = '00000'.
     IF sy-subrc <> 0.
@@ -1558,8 +1834,9 @@ FORM process_repair_only.
     ENDIF.
 
     " 4. Heal AGR_1251 & AGR_1250
-    DATA lt_newly_bound2 TYPE ty_t_var_objfld.
-    CLEAR lt_newly_bound2.
+    DATA: lt_newly_bound2  TYPE ty_t_var_objfld,
+          lt_replaced_vals2 TYPE ty_t_pt1252.
+    CLEAR: lt_newly_bound2, lt_replaced_vals2.
     PERFORM analyze_and_heal_1251_1250 USING    ls_role-agr_name
                                        CHANGING lt_pt1251
                                                 lt_pt1250
@@ -1569,7 +1846,8 @@ FORM process_repair_only.
                                                 lv_fixed_auths
                                                 lv_heal_det
                                                 lv_heal_read_err
-                                                lt_newly_bound2.
+                                                lt_newly_bound2
+                                                lt_replaced_vals2.
     IF lv_heal_read_err IS NOT INITIAL.
       IF lv_enq_held2 = abap_true.
         CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -1625,21 +1903,11 @@ FORM process_repair_only.
       INSERT VALUE ty_act_k2( object = ls_h2-object auth = ls_h2-auth ) INTO TABLE lt_act_k2.
     ENDLOOP.
 
-    DATA lt_var_objflds2 TYPE ty_t_var_objfld.
-    CLEAR lt_var_objflds2.
     LOOP AT lt_pt1251 INTO DATA(ls_p51)
       WHERE deleted = space AND copied <> 'I' AND low CP '$*'.
       IF line_exists( lt_act_k2[ object = ls_p51-object auth = ls_p51-auth ] )
          AND line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = ls_p51-low ] ).
         APPEND ls_p51-low TO lt_active_vars.
-        READ TABLE lt_var_objflds2
-          WITH KEY varbl = ls_p51-low object = ls_p51-object field = ls_p51-field
-          TRANSPORTING NO FIELDS.
-        IF sy-subrc <> 0.
-          INSERT VALUE ty_var_objfld(
-            object = ls_p51-object field = ls_p51-field varbl = ls_p51-low )
-            INTO TABLE lt_var_objflds2.
-        ENDIF.
       ENDIF.
     ENDLOOP.
     SORT lt_active_vars.
@@ -1662,13 +1930,15 @@ FORM process_repair_only.
         ENDIF.
       ENDLOOP.
 
+      DATA(lv_is_crit2) = xsdbool( lv_avar = '$RFC_SYSID' OR lv_avar = '$RFC_CLIENT' OR lv_avar = '$RFC_USER' ).
       IF lv_has_any_row = abap_false.
-        " Missing in AGR_1252: Master/Standalone -> '-1', Derived -> '*' (if p_astnon) else '-1'
+        " Missing in AGR_1252: Master -> '-1', Derived/Standalone -> '*' (if p_astnon & non-critical) else space
         DATA(lv_new_def) = COND agval(
-          WHEN lv_parent_chk IS NOT INITIAL AND p_astnon = abap_true THEN '*'
-          ELSE '-1' ).
+          WHEN lv_is_master_role2 = abap_true THEN '-1'
+          WHEN lv_allow_org_star2 = abap_true AND p_astnon = abap_true AND lv_is_crit2 = abap_false THEN '*'
+          ELSE space ).
         IF lv_new_def = '*'.
-          PERFORM check_org_s_user_val USING lv_avar lv_new_def space lt_var_objflds2
+          PERFORM check_org_s_user_val USING lv_avar lv_new_def space
                                        CHANGING lv_sval_err2.
           IF lv_sval_err2 IS NOT INITIAL.
             EXIT.
@@ -1684,8 +1954,9 @@ FORM process_repair_only.
         lv_fix_1252 = abap_true.
       ELSEIF lv_has_maint_row = abap_false.
         DATA(lv_unm_def) = COND agval(
-          WHEN lv_parent_chk IS NOT INITIAL AND p_astnon = abap_true THEN '*'
-          ELSE '-1' ).
+          WHEN lv_is_master_role2 = abap_true THEN '-1'
+          WHEN lv_allow_org_star2 = abap_true AND p_astnon = abap_true AND lv_is_crit2 = abap_false THEN '*'
+          ELSE space ).
         DATA(lv_need_norm) = abap_false.
         DATA(lv_cnt_avar)  = 0.
         LOOP AT lt_pt1252 INTO ls_1252_chk WHERE varbl = lv_avar.
@@ -1696,7 +1967,7 @@ FORM process_repair_only.
         ENDLOOP.
         IF lv_need_norm = abap_true OR lv_cnt_avar > 1.
           IF lv_unm_def = '*'.
-            PERFORM check_org_s_user_val USING lv_avar lv_unm_def space lt_var_objflds2
+            PERFORM check_org_s_user_val USING lv_avar lv_unm_def space
                                          CHANGING lv_sval_err2.
             IF lv_sval_err2 IS NOT INITIAL.
               EXIT.
@@ -1709,7 +1980,7 @@ FORM process_repair_only.
       ENDIF.
     ENDLOOP.
 
-    " Verify S_USER_VAL for every newly bound AGR_1251 (object, field) against maintained AGR_1252 values
+    " Verify S_USER_VAL for every newly bound AGR_1251 org field against maintained AGR_1252 values
     IF lv_sval_err2 IS INITIAL AND lt_newly_bound2 IS NOT INITIAL.
       LOOP AT lt_pt1252 INTO DATA(ls_52_nb).
         IF ( ls_52_nb-low IS INITIAL OR ls_52_nb-low = '-1' OR ls_52_nb-low = '$' )
@@ -1720,11 +1991,23 @@ FORM process_repair_only.
           PERFORM check_org_s_user_val USING ls_52_nb-varbl
                                              ls_52_nb-low
                                              ls_52_nb-high
-                                             lt_newly_bound2
                                        CHANGING lv_sval_err2.
           IF lv_sval_err2 IS NOT INITIAL.
             EXIT.
           ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+
+    " Verify S_USER_VAL for replaced concrete AGR_1251 org overrides
+    IF lv_sval_err2 IS INITIAL AND lt_replaced_vals2 IS NOT INITIAL.
+      LOOP AT lt_replaced_vals2 INTO DATA(ls_rep2).
+        PERFORM check_org_s_user_val USING ls_rep2-varbl
+                                           ls_rep2-low
+                                           ls_rep2-high
+                                     CHANGING lv_sval_err2.
+        IF lv_sval_err2 IS NOT INITIAL.
+          EXIT.
         ENDIF.
       ENDLOOP.
     ENDIF.
@@ -1762,68 +2045,111 @@ FORM process_repair_only.
         ls_res-status  = gc_status_ok.
         ls_res-action  = 'UP-TO-DATE'.
         ls_res-message = |[Simulated] Role Org bindings are 100% Standard and clean.|.
+        IF p_genprf = abap_true.
+          DATA(lv_sim_skip2) = xsdbool( lv_is_master_role2 = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
+          IF lv_sim_skip2 = abap_false.
+            DATA: lv_sim_col2 TYPE char10,
+                  lv_sim_msg2 TYPE char200,
+                  lv_sim_noa2 TYPE char01.
+            CLEAR: lv_sim_col2, lv_sim_msg2, lv_sim_noa2.
+            CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+              EXPORTING
+                activity_group        = ls_role-agr_name
+              IMPORTING
+                message_text          = lv_sim_msg2
+                led_color             = lv_sim_col2
+                no_authorization_data = lv_sim_noa2
+              EXCEPTIONS
+                OTHERS                = 1.
+            IF lv_sim_noa2 = 'X'.
+              ls_res-status  = gc_status_warn.
+              ls_res-action  = 'NO-AUTH'.
+              ls_res-message = |[Simulated] Role has no active authorization data in SAP (profile skipped).|.
+            ELSEIF lv_sim_col2 <> 'GREEN'.
+              ls_res-action  = 'SIMULATE'.
+              ls_res-message = |[Simulated] Org bindings clean; profile status is { lv_sim_col2 } - would { COND string( WHEN p_star = abap_true THEN `fill open auths with '*' and ` ELSE `` ) }regenerate profile.|.
+            ENDIF.
+          ENDIF.
+        ENDIF.
       ENDIF.
       PERFORM append_parent_heal_note USING lv_parent_chk p_test lv_par_err CHANGING ls_res-status ls_res-message.
       APPEND ls_res TO gt_results.
       CONTINUE.
     ENDIF.
 
-    " 7. Real Execution (ONLY saves & regenerates when changes actually occurred!)
+    " 7. Real Execution (ONLY saves & regenerates when changes actually occurred or profile needs recovery!)
     IF lv_needs_save = abap_true.
-      DATA(lv_skip_m_gen2) = xsdbool( lv_parent_chk IS INITIAL AND line_exists( lt_pt1252[ low = '-1' ] ) ).
+      DATA(lv_skip_m_gen2) = xsdbool( lv_is_master_role2 = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
       DATA(lv_eff_genprf2) = COND abap_bool( WHEN p_genprf = abap_true AND lv_skip_m_gen2 = abap_false
                                              THEN abap_true ELSE abap_false ).
 
-      PERFORM save_and_generate_role USING    ls_role-agr_name
-                                              lt_pt1251
-                                              lt_pt1250
-                                              lt_pt1252
-                                              lv_fix_1251
-                                              lv_fix_1250
-                                              lv_fix_1252
-                                              lv_eff_genprf2
-                                              lv_enq_held2
-                                     CHANGING lv_enq_ok
-                                              lv_save_err
-                                              lv_gen_subrc
-                                              lv_gen_err
-                                              ls_res-profile
-                                              lv_chk_color
-                                              lv_chk_msg.
-
-      IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+      CLEAR lv_save_err.
+      IF lv_eff_genprf2 = abap_true.
+        PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+      ENDIF.
+      IF lv_save_err IS NOT INITIAL.
+        IF lv_enq_held2 = abap_true.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+            EXPORTING
+              activity_group = ls_role-agr_name
+            EXCEPTIONS
+              OTHERS         = 0.
+        ENDIF.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
         ls_res-message = lv_save_err.
-      ELSEIF lv_eff_genprf2 = abap_true.
-        IF lv_chk_color = 'RED'.
-          ls_res-status  = gc_status_err.
-          ls_res-action  = 'WARNING'.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
-        ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
-          ls_res-status  = gc_status_warn.
-          ls_res-action  = 'FIXED'.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile warning: { lv_gen_err } { lv_chk_msg }|.
-        ELSEIF lv_chk_color = 'GREEN'.
-          ls_res-status  = gc_status_ok.
-          ls_res-action  = 'FIXED'.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile '{ ls_res-profile }' is GREEN.|.
-        ELSEIF lv_chk_color = 'YELLOW'.
-          ls_res-status  = gc_status_warn.
-          ls_res-action  = 'FIXED'.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile Yellow: { lv_chk_msg }|.
-        ELSE.
-          ls_res-status  = gc_status_ok.
-          ls_res-action  = 'FIXED'.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s).|.
-        ENDIF.
       ELSE.
-        ls_res-status  = gc_status_ok.
-        ls_res-action  = 'FIXED'.
-        IF lv_skip_m_gen2 = abap_true AND p_genprf = abap_true.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) on Master Role (unmaintained '-1' orgs: profile gen skipped).|.
+        PERFORM save_and_generate_role USING    ls_role-agr_name
+                                                lt_pt1251
+                                                lt_pt1250
+                                                lt_pt1252
+                                                lv_fix_1251
+                                                lv_fix_1250
+                                                lv_fix_1252
+                                                lv_eff_genprf2
+                                                lv_enq_held2
+                                       CHANGING lv_enq_ok
+                                                lv_save_err
+                                                lv_gen_subrc
+                                                lv_gen_err
+                                                ls_res-profile
+                                                lv_chk_color
+                                                lv_chk_msg.
+
+        IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+          ls_res-status  = gc_status_err.
+          ls_res-action  = 'ERROR'.
+          ls_res-message = lv_save_err.
+        ELSEIF lv_eff_genprf2 = abap_true.
+          IF lv_chk_color = 'RED'.
+            ls_res-status  = gc_status_err.
+            ls_res-action  = 'WARNING'.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile Red: { lv_gen_err } { lv_chk_msg }|.
+          ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'WARNING'.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile warning: { lv_gen_err } { lv_chk_msg }|.
+          ELSEIF lv_chk_color = 'GREEN'.
+            ls_res-status  = gc_status_ok.
+            ls_res-action  = 'FIXED'.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile '{ ls_res-profile }' is GREEN.|.
+          ELSEIF lv_chk_color = 'YELLOW'.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'FIXED'.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile Yellow: { lv_chk_msg }|.
+          ELSE.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'FIXED'.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s).|.
+          ENDIF.
         ELSE.
-          ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile regeneration skipped.|.
+          ls_res-status  = gc_status_ok.
+          ls_res-action  = 'FIXED'.
+          IF lv_skip_m_gen2 = abap_true AND p_genprf = abap_true.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s) on Master Role (blank orgs: profile gen skipped).|.
+          ELSE.
+            ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile regeneration skipped.|.
+          ENDIF.
         ENDIF.
       ENDIF.
     ELSE.
@@ -1833,12 +2159,75 @@ FORM process_repair_only.
             activity_group = ls_role-agr_name
           EXCEPTIONS
             OTHERS         = 0.
+        lv_enq_held2 = abap_false.
       ENDIF.
       SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
         WHERE agr_name = @ls_role-agr_name.
       ls_res-status  = gc_status_ok.
       ls_res-action  = 'UP-TO-DATE'.
       ls_res-message = 'Role Org bindings are 100% Standard and clean.'.
+      IF p_genprf = abap_true.
+        DATA(lv_skip_m_utd2) = xsdbool( lv_is_master_role2 = abap_true AND line_exists( lt_pt1252[ low = space high = space ] ) ).
+        IF lv_skip_m_utd2 = abap_false.
+          DATA lv_chk_noa2 TYPE char01.
+          CLEAR: lv_chk_color, lv_chk_msg, lv_chk_noa2.
+          CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+            EXPORTING
+              activity_group        = ls_role-agr_name
+            IMPORTING
+              message_text          = lv_chk_msg
+              led_color             = lv_chk_color
+              no_authorization_data = lv_chk_noa2
+            EXCEPTIONS
+              OTHERS                = 1.
+          IF lv_chk_noa2 = 'X'.
+            ls_res-status  = gc_status_warn.
+            ls_res-action  = 'NO-AUTH'.
+            ls_res-message = 'Role has no active authorization data in SAP (profile skipped).'.
+          ELSEIF lv_chk_color <> 'GREEN'.
+            CLEAR lv_save_err.
+            PERFORM check_prof_gen_auth USING ls_role-agr_name CHANGING lv_save_err.
+            IF lv_save_err IS NOT INITIAL.
+              ls_res-status  = gc_status_err.
+              ls_res-action  = 'ERROR'.
+              ls_res-message = lv_save_err.
+            ELSE.
+              PERFORM save_and_generate_role USING    ls_role-agr_name
+                                                      lt_pt1251
+                                                      lt_pt1250
+                                                      lt_pt1252
+                                                      abap_false
+                                                      abap_false
+                                                      abap_false
+                                                      abap_true
+                                                      abap_false
+                                             CHANGING lv_enq_ok
+                                                      lv_save_err
+                                                      lv_gen_subrc
+                                                      lv_gen_err
+                                                      ls_res-profile
+                                                      lv_chk_color
+                                                      lv_chk_msg.
+              ls_res-action = 'FIXED'.
+              IF lv_chk_color = 'RED'.
+                ls_res-status  = gc_status_err.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Org bindings clean. Profile Red: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL.
+                ls_res-status  = gc_status_warn.
+                ls_res-action  = 'WARNING'.
+                ls_res-message = |Org bindings clean. Profile warning: { lv_gen_err } { lv_chk_msg }|.
+              ELSEIF lv_chk_color = 'GREEN'.
+                ls_res-status  = gc_status_ok.
+                ls_res-message = |Org bindings clean; regenerated Profile '{ ls_res-profile }' is GREEN.|.
+              ELSE.
+                ls_res-status  = gc_status_warn.
+                ls_res-message = |Org bindings clean. Profile status: { lv_chk_color } { lv_chk_msg }|.
+              ENDIF.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDIF.
     ENDIF.
 
     PERFORM append_parent_heal_note USING lv_parent_chk p_test lv_par_err CHANGING ls_res-status ls_res-message.
@@ -1849,23 +2238,24 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form analyze_and_heal_1251_1250
 *&---------------------------------------------------------------------*
-* Reads AGR_1250 & AGR_1251 and restores corrupted Org Level fields
-* back to $VARBL while honoring SAP TPR_ST_MOD domain semantics:
-*   'S' = Standard, 'G' = Maintained, 'M' = Changed, 'U' = Manual.
-* Manual ('U') AGR_1250 headers & concrete overrides are NEVER downgraded;
-* per SAP LSUPRNF1H, $VARBL rows in AGR_1251 MUST have MODIFIED = 'S'.
-* Only 'M' headers whose Org fields were actually healed are re-evaluated.
+* Reads AGR_1250 & AGR_1251 and restores all active overridden or
+* corrupted Org Level fields (including 'G'/'M'/'U' overrides) back to
+* $VARBL (MODIFIED = 'S', NEU = 'O'), returning replaced concrete values
+* in et_replaced_vals for symmetric S_USER_VAL ($ORGVALUE$) checks.
+* Re-evaluates 'M'/'G' AGR_1250 headers of healed auths per LSUPRNF22
+* while preserving manually added ('U') AGR_1250 object headers.
 *&---------------------------------------------------------------------*
-FORM analyze_and_heal_1251_1250 USING    iv_role        TYPE agr_name
-                                CHANGING ct_pt1251      TYPE ty_t_pt1251
-                                         ct_pt1250      TYPE ty_t_pt1250
-                                         ev_fix_1251    TYPE abap_bool
-                                         ev_fix_1250    TYPE abap_bool
-                                         ev_fixed_flds  TYPE i
-                                         ev_fixed_auth  TYPE i
-                                         ev_detail      TYPE string
-                                         ev_read_err    TYPE string
-                                         et_newly_bound TYPE ty_t_var_objfld.
+FORM analyze_and_heal_1251_1250 USING    iv_role          TYPE agr_name
+                                CHANGING ct_pt1251        TYPE ty_t_pt1251
+                                         ct_pt1250        TYPE ty_t_pt1250
+                                         ev_fix_1251      TYPE abap_bool
+                                         ev_fix_1250      TYPE abap_bool
+                                         ev_fixed_flds    TYPE i
+                                         ev_fixed_auth    TYPE i
+                                         ev_detail        TYPE string
+                                         ev_read_err      TYPE string
+                                         et_newly_bound   TYPE ty_t_var_objfld
+                                         et_replaced_vals TYPE ty_t_pt1252.
   TYPES: BEGIN OF ty_hdr_mod,
            object   TYPE xuobject,
            auth     TYPE xuauth,
@@ -1874,23 +2264,18 @@ FORM analyze_and_heal_1251_1250 USING    iv_role        TYPE agr_name
          BEGIN OF ty_obj_auth_key,
            object TYPE xuobject,
            auth   TYPE xuauth,
-         END OF ty_obj_auth_key,
-         BEGIN OF ty_obj_auth_fld,
-           object TYPE xuobject,
-           auth   TYPE xuauth,
-           field  TYPE xufield,
-         END OF ty_obj_auth_fld.
+         END OF ty_obj_auth_key.
 
-  DATA: lt_act_hdr        TYPE HASHED TABLE OF ty_hdr_mod WITH UNIQUE KEY object auth,
-        lt_seen_key       TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line,
-        lt_healed_auths   TYPE HASHED TABLE OF ty_obj_auth_key WITH UNIQUE KEY object auth,
-        lt_decoupled_flds TYPE HASHED TABLE OF ty_obj_auth_fld WITH UNIQUE KEY object auth field,
-        lt_clean          TYPE STANDARD TABLE OF pt1251,
-        lv_key            TYPE string,
-        lv_det_item       TYPE string.
+  DATA: lt_act_hdr      TYPE HASHED TABLE OF ty_hdr_mod WITH UNIQUE KEY object auth,
+        lt_seen_key     TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line,
+        lt_healed_auths TYPE HASHED TABLE OF ty_obj_auth_key WITH UNIQUE KEY object auth,
+        lt_clean        TYPE STANDARD TABLE OF pt1251,
+        lv_key          TYPE string,
+        lv_det_item     TYPE string.
 
   CLEAR: ct_pt1251, ct_pt1250, ev_fix_1251, ev_fix_1250,
-         ev_fixed_flds, ev_fixed_auth, ev_detail, ev_read_err, et_newly_bound.
+         ev_fixed_flds, ev_fixed_auth, ev_detail, ev_read_err,
+         et_newly_bound, et_replaced_vals.
 
   CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
 
@@ -1937,53 +2322,23 @@ FORM analyze_and_heal_1251_1250 USING    iv_role        TYPE agr_name
     RETURN.
   ENDIF.
 
-  " Pre-scan: detect decoupled concrete 'G'/'M'/'U' org overrides (never compare low(1) = '$' so '$TMP' survives)
-  LOOP AT ct_pt1251 INTO DATA(ls_pre).
-    IF ls_pre-deleted <> space OR ls_pre-copied = 'I'.
-      CONTINUE.
-    ENDIF.
-    IF NOT line_exists( lt_act_hdr[ object = ls_pre-object auth = ls_pre-auth ] ).
-      CONTINUE.
-    ENDIF.
-    READ TABLE gt_usorg_map INTO DATA(ls_um_pre) WITH TABLE KEY field = ls_pre-field.
-    IF sy-subrc <> 0.
-      CONTINUE.
-    ENDIF.
-    IF ( ls_pre-modified = 'G' OR ls_pre-modified = 'M' OR ls_pre-modified = 'U' )
-       AND ( ( ls_pre-low IS NOT INITIAL AND ls_pre-low <> '-1'
-               AND ls_pre-low <> '$' AND ls_pre-low <> ls_um_pre-varbl )
-             OR ls_pre-high IS NOT INITIAL ).
-      INSERT VALUE ty_obj_auth_fld(
-        object = ls_pre-object auth = ls_pre-auth field = ls_pre-field )
-        INTO TABLE lt_decoupled_flds.
-    ENDIF.
-  ENDLOOP.
-
-  " Rebind non-decoupled Org fields on ACTIVE auth instances with MODIFIED = 'S' (SAPLSUPRN LSUPRNF1H)
+  " Rebind all active overridden/corrupted Org fields with $VARBL and MODIFIED = 'S' (SAPLSUPRN LSUPRNF1H)
   LOOP AT ct_pt1251 INTO DATA(ls_f51).
     IF ls_f51-deleted = space AND ls_f51-copied <> 'I'.
-      READ TABLE lt_act_hdr INTO DATA(ls_hdr)
-        WITH TABLE KEY object = ls_f51-object auth = ls_f51-auth.
+      READ TABLE lt_act_hdr
+        WITH TABLE KEY object = ls_f51-object auth = ls_f51-auth
+        TRANSPORTING NO FIELDS.
       IF sy-subrc = 0.
         READ TABLE gt_usorg_map INTO DATA(ls_um) WITH TABLE KEY field = ls_f51-field.
         IF sy-subrc = 0.
-          IF line_exists( lt_decoupled_flds[
-               object = ls_f51-object auth = ls_f51-auth field = ls_f51-field ] ).
-            IF ( ls_f51-low IS INITIAL OR ls_f51-low = '-1'
-                 OR ls_f51-low = '$' OR ls_f51-low = ls_um-varbl )
-               AND ls_f51-high IS INITIAL.
-              ev_fix_1251   = abap_true.
-              ev_fixed_flds = ev_fixed_flds + 1.
-              INSERT VALUE ty_obj_auth_key( object = ls_f51-object auth = ls_f51-auth )
-                INTO TABLE lt_healed_auths.
-              CONTINUE.
-            ENDIF.
-            APPEND ls_f51 TO lt_clean.
-            CONTINUE.
-          ENDIF.
-
           lv_key = |{ ls_f51-object }:{ ls_f51-auth }:{ ls_f51-field }|.
           IF line_exists( lt_seen_key[ table_line = lv_key ] ).
+            IF ( ls_f51-low IS NOT INITIAL AND ls_f51-low <> '-1'
+                 AND ls_f51-low <> '$' AND ls_f51-low <> ls_um-varbl )
+               OR ls_f51-high IS NOT INITIAL.
+              APPEND VALUE pt1252( varbl = ls_um-varbl low = ls_f51-low high = ls_f51-high )
+                TO et_replaced_vals.
+            ENDIF.
             ev_fix_1251   = abap_true.
             ev_fixed_flds = ev_fixed_flds + 1.
             INSERT VALUE ty_obj_auth_key( object = ls_f51-object auth = ls_f51-auth )
@@ -1994,6 +2349,12 @@ FORM analyze_and_heal_1251_1250 USING    iv_role        TYPE agr_name
 
           IF ls_f51-low <> ls_um-varbl OR ls_f51-high IS NOT INITIAL
              OR ls_f51-modified <> 'S'.
+            IF ( ls_f51-low IS NOT INITIAL AND ls_f51-low <> '-1'
+                 AND ls_f51-low <> '$' AND ls_f51-low <> ls_um-varbl )
+               OR ls_f51-high IS NOT INITIAL.
+              APPEND VALUE pt1252( varbl = ls_um-varbl low = ls_f51-low high = ls_f51-high )
+                TO et_replaced_vals.
+            ENDIF.
             ls_f51-low      = ls_um-varbl.
             ls_f51-high     = space.
             ls_f51-modified = 'S'.
@@ -2020,27 +2381,37 @@ FORM analyze_and_heal_1251_1250 USING    iv_role        TYPE agr_name
   ENDLOOP.
   ct_pt1251 = lt_clean.
 
-  " Normalize ONLY 'M' (Changed) headers whose Org fields were actually healed; NEVER touch unrelated 'M' or 'U'
+  SORT et_replaced_vals BY varbl low high.
+  DELETE ADJACENT DUPLICATES FROM et_replaced_vals COMPARING varbl low high.
+
+  " Re-evaluate 'M'/'G' headers whose Org fields were healed per LSUPRNF22; preserve manual ('U') headers
   IF lt_healed_auths IS NOT INITIAL.
     LOOP AT ct_pt1250 ASSIGNING FIELD-SYMBOL(<ls_a50>)
-      WHERE deleted = space AND copied <> 'I' AND modified = 'M'.
+      WHERE deleted = space AND copied <> 'I' AND ( modified = 'M' OR modified = 'G' ).
       IF NOT line_exists( lt_healed_auths[ object = <ls_a50>-object auth = <ls_a50>-auth ] ).
         CONTINUE.
       ENDIF.
+      DATA(lv_has_u) = abap_false.
       DATA(lv_has_m) = abap_false.
       DATA(lv_has_g) = abap_false.
       LOOP AT ct_pt1251 INTO DATA(ls_chk_f)
         WHERE object = <ls_a50>-object AND auth = <ls_a50>-auth
           AND deleted = space AND copied <> 'I'.
-        IF ls_chk_f-modified = 'M'.
+        IF ls_chk_f-modified = 'U'.
+          lv_has_u = abap_true.
+        ELSEIF ls_chk_f-modified = 'M'.
           lv_has_m = abap_true.
-          EXIT.
         ELSEIF ls_chk_f-modified = 'G'.
           lv_has_g = abap_true.
         ENDIF.
       ENDLOOP.
-      IF lv_has_m = abap_false.
-        <ls_a50>-modified = COND #( WHEN lv_has_g = abap_true THEN 'G' ELSE 'S' ).
+      DATA(lv_new_mod) = COND char1(
+        WHEN lv_has_u = abap_true THEN 'U'
+        WHEN lv_has_m = abap_true THEN 'M'
+        WHEN lv_has_g = abap_true THEN 'G'
+        ELSE 'S' ).
+      IF <ls_a50>-modified <> lv_new_mod.
+        <ls_a50>-modified = lv_new_mod.
         <ls_a50>-neu      = 'O'.
         ev_fix_1250       = abap_true.
         ev_fixed_auth     = ev_fixed_auth + 1.
@@ -2055,7 +2426,7 @@ ENDFORM.
 * Certified PFCG lifecycle:
 *   ENQUEUE -> SAVE 1251/1250/1252 -> PRGN_UPDATE_DATABASE ->
 *   PRGN_SET_ACTGROUP_TIMESTAMP -> COMMIT WORK AND WAIT -> DEQUEUE ->
-*   SUPRN_DARK_MANIPULATE_PROFILE (fill_fields_with_star = space) ->
+*   SUPRN_DARK_MANIPULATE_PROFILE (fill_fields_with_star = p_star) ->
 *   COMMIT WORK AND WAIT -> PRGN_CHECK_PROFILE_STATUS
 *&---------------------------------------------------------------------*
 FORM save_and_generate_role USING    iv_role        TYPE agr_name
@@ -2082,8 +2453,9 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
   CLEAR: ev_enq_ok, ev_save_err, ev_gen_subrc, ev_gen_err,
          ev_profile, ev_chk_color, ev_chk_msg.
 
-  " 1. Enqueue Role (unless caller already holds enqueue lock across Read -> Save!)
-  IF iv_already_enq = abap_false.
+  " 1. Enqueue Role when saving changes (unless caller already holds enqueue lock across Read -> Save!)
+  IF iv_already_enq = abap_false
+     AND ( iv_save_1251 = abap_true OR iv_save_1250 = abap_true OR iv_save_1252 = abap_true ).
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
         activity_group          = iv_role
@@ -2101,92 +2473,97 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
   ENDIF.
   ev_enq_ok = abap_true.
 
-  " 2. Clear SAPLPRGN globals & save modified structures via standard PFCG FMs
-  CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-
-  IF iv_save_1251 = abap_true.
-    lt_pt1251_loc = it_pt1251.
-    CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
-      EXPORTING
-        activity_group = iv_role
-      TABLES
-        field_values   = lt_pt1251_loc
-      EXCEPTIONS
-        OTHERS         = 1.
-    IF sy-subrc <> 0.
-      ev_save_err = |PRGN_1251_SAVE_FIELD_VALUES failed (sy-subrc = { sy-subrc }).|.
-    ENDIF.
-  ENDIF.
-
-  IF ev_save_err IS INITIAL AND iv_save_1250 = abap_true.
-    lt_pt1250_loc = it_pt1250.
-    CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
-      EXPORTING
-        activity_group = iv_role
-      TABLES
-        auth_data      = lt_pt1250_loc
-      EXCEPTIONS
-        OTHERS         = 1.
-    IF sy-subrc <> 0.
-      ev_save_err = |PRGN_1250_SAVE_AUTH_DATA failed (sy-subrc = { sy-subrc }).|.
-    ENDIF.
-  ENDIF.
-
-  IF ev_save_err IS INITIAL AND iv_save_1252 = abap_true.
-    lt_pt1252_loc = it_pt1252.
-    CALL FUNCTION 'PRGN_1252_SAVE_ORG_LEVELS'
-      EXPORTING
-        activity_group = iv_role
-      TABLES
-        org_levels     = lt_pt1252_loc
-      EXCEPTIONS
-        OTHERS         = 1.
-    IF sy-subrc <> 0.
-      ev_save_err = |PRGN_1252_SAVE_ORG_LEVELS failed (sy-subrc = { sy-subrc }).|.
-    ENDIF.
-  ENDIF.
-
-  IF ev_save_err IS INITIAL.
-    CALL FUNCTION 'PRGN_UPDATE_DATABASE'
-      EXCEPTIONS
-        OTHERS = 1.
-    IF sy-subrc <> 0.
-      ev_save_err = |PRGN_UPDATE_DATABASE failed (sy-subrc = { sy-subrc }).|.
-    ENDIF.
-  ENDIF.
-
-  IF ev_save_err IS INITIAL.
-    CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-      EXPORTING
-        activity_group = iv_role
-        no_commit      = 'X'
-      EXCEPTIONS
-        OTHERS         = 0.
-    COMMIT WORK AND WAIT.
-  ELSE.
-    ROLLBACK WORK.
+  " 2. Clear SAPLPRGN globals & save modified structures via standard PFCG FMs (when changes exist)
+  IF iv_save_1251 = abap_true OR iv_save_1250 = abap_true OR iv_save_1252 = abap_true.
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+
+    IF iv_save_1251 = abap_true.
+      lt_pt1251_loc = it_pt1251.
+      CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
+        EXPORTING
+          activity_group = iv_role
+        TABLES
+          field_values   = lt_pt1251_loc
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc <> 0.
+        ev_save_err = |PRGN_1251_SAVE_FIELD_VALUES failed (sy-subrc = { sy-subrc }).|.
+      ENDIF.
+    ENDIF.
+
+    IF ev_save_err IS INITIAL AND iv_save_1250 = abap_true.
+      lt_pt1250_loc = it_pt1250.
+      CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
+        EXPORTING
+          activity_group = iv_role
+        TABLES
+          auth_data      = lt_pt1250_loc
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc <> 0.
+        ev_save_err = |PRGN_1250_SAVE_AUTH_DATA failed (sy-subrc = { sy-subrc }).|.
+      ENDIF.
+    ENDIF.
+
+    IF ev_save_err IS INITIAL AND iv_save_1252 = abap_true.
+      lt_pt1252_loc = it_pt1252.
+      CALL FUNCTION 'PRGN_1252_SAVE_ORG_LEVELS'
+        EXPORTING
+          activity_group = iv_role
+        TABLES
+          org_levels     = lt_pt1252_loc
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc <> 0.
+        ev_save_err = |PRGN_1252_SAVE_ORG_LEVELS failed (sy-subrc = { sy-subrc }).|.
+      ENDIF.
+    ENDIF.
+
+    IF ev_save_err IS INITIAL.
+      CALL FUNCTION 'PRGN_UPDATE_DATABASE'
+        EXCEPTIONS
+          OTHERS = 1.
+      IF sy-subrc <> 0.
+        ev_save_err = |PRGN_UPDATE_DATABASE failed (sy-subrc = { sy-subrc }).|.
+      ENDIF.
+    ENDIF.
+
+    IF ev_save_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    ENDIF.
   ENDIF.
 
   " 3. Crucial: Always DEQUEUE before SUPRN_DARK_MANIPULATE_PROFILE
-  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
-    EXPORTING
-      activity_group = iv_role
-    EXCEPTIONS
-      OTHERS         = 0.
+  IF iv_already_enq = abap_true
+     OR iv_save_1251 = abap_true OR iv_save_1250 = abap_true OR iv_save_1252 = abap_true.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING
+        activity_group = iv_role
+      EXCEPTIONS
+        OTHERS         = 0.
+  ENDIF.
 
   IF ev_save_err IS NOT INITIAL.
     RETURN.
   ENDIF.
 
-  " 4. Dark Profile Generation (NEVER fill non-org fields with '*')
+  " 4. Dark Profile Generation (fill_fields_with_star controlled by p_star)
   IF iv_genprf = abap_true.
     CLEAR lt_bapiret.
     CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
       EXPORTING
         activity_group        = iv_role
         fill_orgs_with_star   = space
-        fill_fields_with_star = space
+        fill_fields_with_star = p_star
         no_dialog             = 'X'
         rebuild_auth_data     = space
         generate_profile      = 'X'
@@ -2198,7 +2575,11 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
         no_auths                       = 3
         too_many_auths                 = 4
         error_when_generating_profile  = 5
-        OTHERS                         = 6.
+        no_auth_for_auth_maint         = 6
+        no_auth_for_role_change        = 7
+        no_auth_for_prof_creation      = 8
+        error_message                  = 9
+        OTHERS                         = 10.
     ev_gen_subrc = sy-subrc.
 
     LOOP AT lt_bapiret INTO DATA(ls_ret) WHERE type CA 'EAX'.
@@ -2220,6 +2601,9 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
           WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
           WHEN 3 THEN 'No authorization data found'
           WHEN 4 THEN 'Too many authorizations for profile'
+          WHEN 6 THEN 'Missing authorization to fill open auth values with "*" (S_USER_VAL)'
+          WHEN 7 THEN 'Missing role change authorization (S_USER_AGR)'
+          WHEN 8 THEN 'Missing profile creation authorization (S_USER_PRO)'
           ELSE |Profile generation failed (sy-subrc = { ev_gen_subrc })| ).
       ENDIF.
     ENDIF.
@@ -2307,8 +2691,9 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
     lv_par_enq = abap_true.
   ENDIF.
 
-  DATA lt_newly_bound_par TYPE ty_t_var_objfld.
-  CLEAR lt_newly_bound_par.
+  DATA: lt_newly_bound_par TYPE ty_t_var_objfld,
+        lt_replaced_par    TYPE ty_t_pt1252.
+  CLEAR: lt_newly_bound_par, lt_replaced_par.
   PERFORM analyze_and_heal_1251_1250 USING    iv_parent_role
                                      CHANGING lt_pt1251_par
                                               lt_pt1250_par
@@ -2318,7 +2703,8 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
                                               lv_auths
                                               lv_det
                                               lv_read_err
-                                              lt_newly_bound_par.
+                                              lt_newly_bound_par
+                                              lt_replaced_par.
   IF lv_read_err IS NOT INITIAL.
     IF lv_par_enq = abap_true.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -2373,7 +2759,7 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
     ENDIF.
   ENDLOOP.
 
-  " Verify S_USER_VAL for newly rebound parent AGR_1251 org fields against maintained parent AGR_1252
+  " Verify S_USER_VAL for newly rebound parent AGR_1251 org fields and replaced concrete overrides
   DATA lv_par_sval_err TYPE string.
   CLEAR lv_par_sval_err.
   IF lt_newly_bound_par IS NOT INITIAL.
@@ -2386,7 +2772,6 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
         PERFORM check_org_s_user_val USING ls_p52_nb-varbl
                                            ls_p52_nb-low
                                            ls_p52_nb-high
-                                           lt_newly_bound_par
                                      CHANGING lv_par_sval_err.
         IF lv_par_sval_err IS NOT INITIAL.
           IF lv_par_enq = abap_true.
@@ -2403,36 +2788,71 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
       ENDIF.
     ENDLOOP.
   ENDIF.
+  IF lt_replaced_par IS NOT INITIAL.
+    LOOP AT lt_replaced_par INTO DATA(ls_p_rep).
+      PERFORM check_org_s_user_val USING ls_p_rep-varbl
+                                         ls_p_rep-low
+                                         ls_p_rep-high
+                                   CHANGING lv_par_sval_err.
+      IF lv_par_sval_err IS NOT INITIAL.
+        IF lv_par_enq = abap_true.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+            EXPORTING
+              activity_group = iv_parent_role
+            EXCEPTIONS
+              OTHERS         = 0.
+        ENDIF.
+        ev_error  = lv_par_sval_err.
+        ev_healed = abap_false.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDIF.
 
   IF lv_fix_51 = abap_true OR lv_fix_50 = abap_true OR lv_fix_52 = abap_true.
     ev_healed = abap_true.
     IF iv_test = abap_false.
-      DATA(lv_par_has_m1) = xsdbool( line_exists( lt_pt1252_par[ low = '-1' ] )
-                                     OR line_exists( lt_pt1252_par[ low = space ] ) ).
+      DATA(lv_par_has_m1) = xsdbool( line_exists( lt_pt1252_par[ low = space high = space ] ) ).
       DATA(lv_par_gen) = COND abap_bool( WHEN iv_genprf = abap_true AND lv_par_has_m1 = abap_false
                                          THEN abap_true ELSE abap_false ).
 
-      PERFORM save_and_generate_role USING    iv_parent_role
-                                              lt_pt1251_par
-                                              lt_pt1250_par
-                                              lt_pt1252_par
-                                              lv_fix_51
-                                              lv_fix_50
-                                              lv_fix_52
-                                              lv_par_gen
-                                              lv_par_enq
-                                     CHANGING lv_enq_ok
-                                              lv_save_err
-                                              lv_gen_subrc
-                                              lv_gen_err
-                                              lv_prof
-                                              lv_color
-                                              lv_msg.
-      IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+      CLEAR lv_save_err.
+      IF lv_par_gen = abap_true.
+        PERFORM check_prof_gen_auth USING iv_parent_role CHANGING lv_save_err.
+      ENDIF.
+      IF lv_save_err IS NOT INITIAL.
+        IF lv_par_enq = abap_true.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+            EXPORTING
+              activity_group = iv_parent_role
+            EXCEPTIONS
+              OTHERS         = 0.
+        ENDIF.
         ev_error  = lv_save_err.
         ev_healed = abap_false.
-      ELSEIF lv_par_gen = abap_true AND ( lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL ).
-        ev_error = |Parent '{ iv_parent_role }' profile warning: { lv_gen_err }|.
+      ELSE.
+        PERFORM save_and_generate_role USING    iv_parent_role
+                                                lt_pt1251_par
+                                                lt_pt1250_par
+                                                lt_pt1252_par
+                                                lv_fix_51
+                                                lv_fix_50
+                                                lv_fix_52
+                                                lv_par_gen
+                                                lv_par_enq
+                                       CHANGING lv_enq_ok
+                                                lv_save_err
+                                                lv_gen_subrc
+                                                lv_gen_err
+                                                lv_prof
+                                                lv_color
+                                                lv_msg.
+        IF lv_enq_ok = abap_false OR lv_save_err IS NOT INITIAL.
+          ev_error  = lv_save_err.
+          ev_healed = abap_false.
+        ELSEIF lv_par_gen = abap_true AND ( lv_gen_subrc <> 0 OR lv_gen_err IS NOT INITIAL ).
+          ev_error = |Parent '{ iv_parent_role }' profile warning: { lv_gen_err }|.
+        ENDIF.
       ENDIF.
     ENDIF.
   ELSEIF lv_par_enq = abap_true.
@@ -2648,17 +3068,16 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form check_org_s_user_val
 *&---------------------------------------------------------------------*
-FORM check_org_s_user_val USING    iv_varbl       TYPE clike
-                                   iv_low         TYPE clike
-                                   iv_high        TYPE clike
-                                   it_var_objflds TYPE ty_t_var_objfld
-                          CHANGING ev_err         TYPE string.
+FORM check_org_s_user_val USING    iv_varbl TYPE clike
+                                   iv_low   TYPE clike
+                                   iv_high  TYPE clike
+                          CHANGING ev_err   TYPE string.
   CLEAR ev_err.
 
-  DATA: lv_varbl    TYPE agval,
-        lt_chk_vals TYPE STANDARD TABLE OF agval,
-        lv_chk_v    TYPE xuval,
-        lv_checked  TYPE abap_bool.
+  DATA: lv_varbl   TYPE agval,
+        lv_org_fld TYPE xuvariable,
+        lv_lo      TYPE xuval,
+        lv_hi      TYPE xuval.
 
   lv_varbl = iv_varbl.
 
@@ -2667,46 +3086,99 @@ FORM check_org_s_user_val USING    iv_varbl       TYPE clike
     RETURN.
   ENDIF.
 
-  IF iv_low IS NOT INITIAL AND iv_low <> '-1' AND iv_low <> '$'.
-    APPEND iv_low TO lt_chk_vals.
-  ENDIF.
-  IF iv_high IS NOT INITIAL.
-    APPEND iv_high TO lt_chk_vals.
+  IF NOT line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = lv_varbl ] ).
+    ev_err = |No USORG mapping found to verify S_USER_VAL for { lv_varbl }.|.
+    RETURN.
   ENDIF.
 
-  LOOP AT lt_chk_vals INTO DATA(lv_raw_v).
-    lv_chk_v = COND #( WHEN lv_raw_v = ''' ''' THEN space ELSE lv_raw_v ).
-    lv_checked = abap_false.
+  lv_org_fld = COND xuvariable(
+    WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$'
+    THEN lv_varbl+1 ELSE lv_varbl ).
 
-    LOOP AT it_var_objflds INTO DATA(ls_vof) WHERE varbl = lv_varbl.
-      lv_checked = abap_true.
-      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-        ID 'OBJECT'     FIELD ls_vof-object
-        ID 'AUTH_FIELD' FIELD ls_vof-field
-        ID 'AUTH_VALUE' FIELD lv_chk_v.
+  AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+    ID 'OBJECT'     FIELD '$ORGVALUE$'
+    ID 'AUTH_FIELD' FIELD lv_org_fld
+    ID 'AUTH_VALUE' DUMMY.
+  IF sy-subrc <> 0.
+    ev_err = |Missing S_USER_VAL auth for { lv_varbl } ($ORGVALUE$/{ lv_org_fld }).|.
+    RETURN.
+  ENDIF.
+
+  lv_lo = COND xuval( WHEN iv_low = ''' ''' OR iv_low = '''''' THEN space ELSE iv_low ).
+  lv_hi = COND xuval( WHEN iv_high = ''' ''' OR iv_high = '''''' THEN space ELSE iv_high ).
+
+  IF iv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD '$ORGVALUE$'
+      ID 'AUTH_FIELD' FIELD lv_org_fld
+      ID 'AUTH_VALUE' FIELD '*'.
+    IF sy-subrc <> 0.
+      ev_err = |Missing S_USER_VAL '*' auth for interval { lv_varbl } ($ORGVALUE$/{ lv_org_fld } [{ iv_low }-{ iv_high }]).|.
+      RETURN.
+    ENDIF.
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD '$ORGVALUE$'
+      ID 'AUTH_FIELD' FIELD lv_org_fld
+      ID 'AUTH_VALUE' FIELD lv_lo.
+    IF sy-subrc <> 0.
+      ev_err = |Missing S_USER_VAL auth for { lv_varbl } ($ORGVALUE$/{ lv_org_fld } = '{ iv_low }').|.
+      RETURN.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_prof_gen_auth
+*&---------------------------------------------------------------------*
+FORM check_prof_gen_auth USING    iv_role TYPE agr_name
+                         CHANGING ev_err  TYPE string.
+  DATA: lt_profs TYPE STANDARD TABLE OF agr_1016-profile,
+        lv_prof  TYPE agr_1016-profile.
+
+  CLEAR ev_err.
+  AUTHORITY-CHECK OBJECT 'S_USER_AGR'
+    ID 'ACT_GROUP' FIELD iv_role
+    ID 'ACTVT'     FIELD '64'.
+  IF sy-subrc <> 0.
+    ev_err = |No profile generation authorization for role '{ iv_role }' (S_USER_AGR, ACTVT 64).|.
+    RETURN.
+  ENDIF.
+
+  SELECT profile FROM agr_1016 WHERE agr_name = @iv_role INTO TABLE @lt_profs.
+  IF sy-subrc = 0 AND lt_profs IS NOT INITIAL.
+    LOOP AT lt_profs INTO lv_prof.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' FIELD lv_prof
+        ID 'ACTVT'   FIELD '02'.
       IF sy-subrc <> 0.
-        ev_err = |Missing S_USER_VAL auth for { lv_varbl } ({ ls_vof-object }/{ ls_vof-field } = '{ lv_raw_v }').|.
+        AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+          ID 'PROFILE' FIELD lv_prof
+          ID 'ACTVT'   FIELD '01'.
+      ENDIF.
+      IF sy-subrc <> 0.
+        ev_err = |No authorization for profile '{ lv_prof }' on role '{ iv_role }' (S_USER_PRO).|.
         RETURN.
       ENDIF.
     ENDLOOP.
-
-    IF lv_checked = abap_false.
-      LOOP AT gt_usorg_map INTO DATA(ls_uo_fb)
-        USING KEY by_varbl WHERE varbl = lv_varbl.
-        lv_checked = abap_true.
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD '*'
-          ID 'AUTH_FIELD' FIELD ls_uo_fb-field
-          ID 'AUTH_VALUE' FIELD lv_chk_v.
-        IF sy-subrc <> 0.
-          ev_err = |Missing S_USER_VAL auth for { lv_varbl } (*/{ ls_uo_fb-field } = '{ lv_raw_v }').|.
-          RETURN.
-        ENDIF.
-      ENDLOOP.
-      IF lv_checked = abap_false.
-        ev_err = |No USORG mapping found to verify S_USER_VAL for { lv_varbl }.|.
+  ELSE.
+    SELECT SINGLE profile FROM agr_prof INTO @lv_prof WHERE agr_name = @iv_role.
+    IF sy-subrc = 0 AND lv_prof IS NOT INITIAL.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' FIELD lv_prof
+        ID 'ACTVT'   FIELD '01'.
+      IF sy-subrc <> 0.
+        ev_err = |No authorization to create profile '{ lv_prof }' on role '{ iv_role }' (S_USER_PRO, ACTVT 01).|.
+        RETURN.
+      ENDIF.
+    ELSE.
+      AUTHORITY-CHECK OBJECT 'S_USER_PRO'
+        ID 'PROFILE' DUMMY
+        ID 'ACTVT'   FIELD '01'.
+      IF sy-subrc <> 0.
+        ev_err = |No profile creation authorization (S_USER_PRO, ACTVT 01) for role '{ iv_role }'.|.
         RETURN.
       ENDIF.
     ENDIF.
-  ENDLOOP.
+  ENDIF.
 ENDFORM.

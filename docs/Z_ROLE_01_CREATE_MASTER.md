@@ -21,7 +21,7 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 [ PRGN_RFC_CREATE_ACTIVITY_GROUP ]   [ PRGN_RFC_CREATE_AGR_MULTIPLE ]
   - Create Role & Menu Folder          - Create Empty Role Shell
   - Nest Valid TCodes                  - Clean AGR_TEXTS
-  - Default AGR_1252 to '-1'           - Default AGR_1252 to '-1'
+  - Default AGR_1252 to '-1'           - (No menu/auth data: shell only)
   - Dark Profile Generation            - Status: @09@ [WARN]
   - Status: @08@ [OK] / @09@ [WARN]
             │
@@ -35,21 +35,22 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 
 1. **Exact Description Spacing**: Reads role descriptions without destructive `CONDENSE`, preserving whitespace in role titles and menu folder names.
 2. **Comment Suppression**: Automatically removes the default SAP comment line (`"The role was created automatically..."`) from `AGR_TEXTS`.
-3. **Template Org Level Architecture (`-1`) & Full Green Profile Generation**:
-   - Defaults all Org Levels to `'-1'` to prevent dangerous wildcard (`*`) access leakage in template roles.
-   - Org Levels are initialized in `AGR_1252` **prior** to runtime profile compilation via `SUPRN_DARK_MANIPULATE_PROFILE`, followed by role timestamp synchronization (`PRGN_SET_ACTGROUP_TIMESTAMP`). This ensures the Master Role always achieves a **100% GREEN status (Generated and Current)** in PFCG.
-   - Post-compilation, all Org Level fields in `AGR_1251` are immediately restored and bound to their dynamic variable pointers (`$VARBL`) with Standard status (`MODIFIED = 'S'`, `NEU = 'O'`), ensuring the template definition is 100% clean and ready for derivation.
+3. **Template Org Level Architecture (`-1`) & Open Authorization Auto-Fill (`p_star = 'X'`)**:
+   - Defaults Master Role Org Levels to `'-1'` in `AGR_1252` **prior** to runtime profile compilation (`'-1'` is non-initial and non-`$VARBL`, so SAP kernel `LSUPRNF1H`/`LSUPRNF22` compiles Master Roles to **100% GREEN**).
+   - When `p_star = 'X'` (Default), passes `fill_fields_with_star = 'X'` to `SUPRN_DARK_MANIPULATE_PROFILE` so all open non-org `AGR_1251` fields default to `'*'` and the Master Role finishes **100% GREEN** with zero open authorizations.
+   - Post-compilation, all Org Level fields in `AGR_1251` are verified/restored to their dynamic variable pointers (`$VARBL`) with Standard status (`MODIFIED = 'S'`, `NEU = 'O'`) while preserving decoupled concrete `'G'/'M'/'U'` overrides.
+   - **UP-TO-DATE Profile Recovery**: Even when role menus already match (`UP-TO-DATE`), if `p_genprf = 'X'` and `PRGN_CHECK_PROFILE_STATUS` is not `'GREEN'` (and role has authorization data), compiles the Master Role profile (and adjusts child roles if enabled) so roles finish GREEN.
 4. **Automatic Child Derived Role Synchronization (`p_adjder = 'X'`)**:
    - Automatically detects all inheriting Derived Single Roles linked in `AGR_DEFINE` (`parent_agr = master_role`).
    - Propagates updated authorization objects down to child roles using `PRGN_RFC_CREATE_DERIVATION`.
    - **Strictly preserves and restores** all existing child Organizational Levels (`AGR_1252`) and safeguards `AGR_1251` org variable bindings (`MODIFIED = 'S'`), preventing customized Company Codes, Plants, or Orgs from being overwritten.
-   - Automatically regenerates child runtime authorization profiles in dark mode and reports child role names in dedicated ALV column `DERIVED_ROLES`.
-5. **Non-Blocking TCode Validation**: If a TCode does not exist in `TSTC`, it is excluded from the menu and reported in a dedicated `Invalid TCodes` column with `@09@ [WARN]` instead of aborting role creation.
+   - When `p_star = 'X'`, verifies SAP standard `AUTHORITY-CHECK OBJECT 'S_USER_VAL'` (`OBJECT = '$ORGVALUE$'`, `AUTH_FIELD = <varbl+1>`, `AUTH_VALUE = '*'`), excludes critical `$RFC_*` variables, defaults remaining unmaintained child org levels and open non-org fields to `'*'`, and compiles child profiles to GREEN.
+5. **Non-Blocking TCode Validation**: If a TCode exceeds 20 chars or does not exist in `TSTC`, it is excluded from the menu and reported in a dedicated `Invalid TCodes` column with `@09@ [WARN]` instead of aborting role creation.
 6. **Two-Way Menu Synchronization (`p_upd = 'X'`)**:
    - Compares existing role menu TCodes in `AGR_TCODES` against incoming CSV entries.
    - **Adds Missing TCodes** (`lt_tcodes_to_add`): appends new TCode nodes to the folder hierarchy.
    - **Removes Surplus TCodes** (`lt_tcodes_to_del`): prunes obsolete nodes from `AGR_SHIER` / `AGR_SHIERT`.
-   - Rebuilds authorizations (`rebuild_auth_data = 'X'`) to strip orphaned auth objects from removed transactions.
+   - Merges authorizations (`rebuild_auth_data = 'M'`) to sync added/removed transaction proposals while preserving custom field restrictions.
    - Reports added and deleted transaction lists in dedicated ALV columns (`TCODES_ADD`, `TCODES_DEL`).
 
 ---
@@ -63,6 +64,7 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 | `p_upd` | `checkbox` | `'X'` | Update existing roles (synchronize description & missing TCodes) |
 | `p_sync` | `checkbox` | `'X'` | Two-Way Sync Menu: when checked (`'X'`), removes surplus TCodes not in CSV; when unchecked (`' '`), appends missing TCodes only |
 | `p_genprf`| `checkbox` | `'X'` | Automatically generate authorization profiles in dark mode |
+| `p_star` | `checkbox` | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) and unmaintained child derived orgs (`AGR_1252`) with `'*'` for GREEN profiles (Master `AGR_1252` stays `'-1'`) |
 | `p_chktc` | `checkbox` | `'X'` | Verify transaction codes against table `TSTC` |
 | `p_adjder`| `checkbox` | `'X'` | Automatically push updated auth objects to child derived roles (preserves Org Levels) |
 
@@ -72,20 +74,28 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 
 | Status Code | GUI Display | Meaning | Action Taken |
 | :--- | :--- | :--- | :--- |
-| **`@08@ [OK]`** | Green LED | Role created / updated successfully with valid TCodes | `CREATED` / `UPDATED` |
-| **`@09@ [WARN]`** | Yellow LED | Role has no TCodes (`N/A`), invalid TCodes excluded, or role skipped | `SIMULATED` / `UP-TO-DATE` / `SKIPPED` |
-| **`@0A@ [ERR]`** | Red LED | Role creation failed (BAPI exception or locking error) | `ERROR` |
+| **`@08@ [OK]`** | Green LED | Role created/updated cleanly, simulation passed, or already up-to-date | `CREATED` / `UPDATED` / `SIMULATED` / `UP-TO-DATE` |
+| **`@09@ [WARN]`** | Yellow LED | Role has no TCodes (`N/A`), invalid TCodes excluded, profile/child/text warning, or skipped | `CREATED` / `UPDATED` / `SIMULATED` / `UP-TO-DATE` / `SKIPPED` |
+| **`@0A@ [ERR]`** | Red LED | Role creation/update failed (authority, lock, description, or BAPI error) | `ERROR` |
 
 ---
 
 ## 🔧 SAP Function Modules Used
 
+- `PRGN_ACTIVITY_GROUP_ENQUEUE` & `PRGN_ACTIVITY_GROUP_DEQUEUE`: Explicit role locking around menu, org, and binding updates (released before dark profile generation).
+- `PRGN_CLEAR_BUFFER`: Clears `SAPLPRGN` global buffers before saves and on rollback.
 - `PRGN_RFC_CREATE_ACTIVITY_GROUP`: Creates role structure and menu folder with transactions.
 - `PRGN_RFC_CREATE_AGR_MULTIPLE`: Creates empty role shell definition.
 - `PRGN_RFC_CHANGE_TEXTS`: Standard FM to maintain role description and strip automatic comment lines.
-- `PRGN_1252_READ_ORG_LEVELS` & `PRGN_1252_SAVE_ORG_LEVELS`: Maintains Org Levels with template default `'-1'`.
+- `PRGN_STRU_LOAD_NODES` & `PRGN_STRU_SAVE_NODES`: Reads and updates role menu folders and TCode hierarchy nodes (`AGR_SHIER`/`AGR_SHIERT`).
+- `PRGN_RFC_CREATE_DERIVATION`: Synchronizes authorization updates down to inheriting Derived Roles (`p_adjder`).
+- `PRGN_1250_READ_AUTH_DATA` & `PRGN_1250_SAVE_AUTH_DATA`: Reads and restores authorization header statuses (`AGR_1250`).
+- `PRGN_1251_READ_FIELD_VALUES` & `PRGN_1251_SAVE_FIELD_VALUES`: Restores Org variable pointers (`$VARBL`) in `AGR_1251`.
+- `PRGN_1252_READ_ORG_LEVELS` & `PRGN_1252_SAVE_ORG_LEVELS`: Maintains Org Levels with template default `'-1'` (Master) and preserved/wildcarded child orgs.
 - `PRGN_UPDATE_DATABASE`: Commits PFCG authorization buffers with full change documents.
+- `PRGN_SET_ACTGROUP_TIMESTAMP`: Updates role modification timestamp.
 - `SUPRN_DARK_MANIPULATE_PROFILE`: Compiles authorization profile in dark mode.
+- `PRGN_CHECK_PROFILE_STATUS`: Verifies and detects non-GREEN profile LED status for recovery.
 
 ---
 

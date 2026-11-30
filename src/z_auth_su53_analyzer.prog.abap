@@ -185,6 +185,14 @@ SELECTION-SCREEN BEGIN OF BLOCK b2 WITH FRAME TITLE title2.
     PARAMETERS: p_actv TYPE abap_bool DEFAULT 'X' AS CHECKBOX.
     SELECTION-SCREEN COMMENT 3(65) text_a.
   SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS: p_star TYPE abap_bool DEFAULT 'X' AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(65) text_s.
+  SELECTION-SCREEN END OF LINE.
+  SELECTION-SCREEN BEGIN OF LINE.
+    PARAMETERS: p_test TYPE abap_bool DEFAULT space AS CHECKBOX.
+    SELECTION-SCREEN COMMENT 3(65) text_t.
+  SELECTION-SCREEN END OF LINE.
 SELECTION-SCREEN END OF BLOCK b2.
 
 *----------------------------------------------------------------------*
@@ -192,8 +200,10 @@ SELECTION-SCREEN END OF BLOCK b2.
 *----------------------------------------------------------------------*
 INITIALIZATION.
   title1 = '1. User Selection'.
-  title2 = '2. Filter Options'.
+  title2 = '2. Filter & Profile Options'.
   text_a = 'Active Single Roles Only'.
+  text_s = 'Fill Open Auths/Orgs with "*" (Green Profile)'.
+  text_t = 'Simulation Mode (Validate [Add to Role] Without Saving)'.
 
 AT SELECTION-SCREEN OUTPUT.
   IF go_docking IS BOUND.
@@ -998,15 +1008,30 @@ FORM add_selected_auths_to_role.
   " If selected role is a Derived Role, all TCode/Auth additions MUST be made
   " to the Leading Role first, then selectively derived down to child roles.
   DATA: lv_target_role TYPE agr_name,
-        lv_is_derived  TYPE abap_bool.
+        lv_is_derived  TYPE abap_bool,
+        lv_live_par    TYPE agr_name.
 
-  READ TABLE gt_user_roles INTO DATA(ls_target_r) WITH KEY agr_name = gv_selected_role.
-  IF sy-subrc = 0 AND ls_target_r-parent_agr IS NOT INITIAL.
-    lv_target_role = ls_target_r-parent_agr.
+  CLEAR lv_live_par.
+  SELECT SINGLE parent_agr FROM agr_define
+    WHERE agr_name = @gv_selected_role
+    INTO @lv_live_par.
+  IF sy-subrc = 0 AND lv_live_par IS NOT INITIAL.
+    lv_target_role = lv_live_par.
     lv_is_derived  = abap_true.
   ELSE.
-    lv_target_role = gv_selected_role.
-    lv_is_derived  = abap_false.
+    IF sy-subrc <> 0.
+      READ TABLE gt_user_roles INTO DATA(ls_target_r) WITH KEY agr_name = gv_selected_role.
+      IF sy-subrc = 0 AND ls_target_r-parent_agr IS NOT INITIAL.
+        lv_target_role = ls_target_r-parent_agr.
+        lv_is_derived  = abap_true.
+      ELSE.
+        lv_target_role = gv_selected_role.
+        lv_is_derived  = abap_false.
+      ENDIF.
+    ELSE.
+      lv_target_role = gv_selected_role.
+      lv_is_derived  = abap_false.
+    ENDIF.
   ENDIF.
 
   " Collect selected items that are not yet in the role
@@ -1200,10 +1225,22 @@ FORM add_selected_auths_to_role.
   ENDIF.
 
   " Determine SU24 objects & check SU24 non-org proposal values (USOBT_C / USOBT) upfront
+  TYPES: BEGIN OF ty_su24_prop,
+           name   TYPE usobt_c-name,
+           object TYPE usobt_c-object,
+           field  TYPE usobt_c-field,
+           low    TYPE usobt_c-low,
+           high   TYPE usobt_c-high,
+         END OF ty_su24_prop.
+  DATA: lt_tcd_sel  TYPE RANGE OF sytcode,
+        lt_su24_y_c TYPE HASHED TABLE OF ty_su24_key WITH UNIQUE KEY name object,
+        lt_su24_y_s TYPE HASHED TABLE OF ty_su24_key WITH UNIQUE KEY name object,
+        lt_usobt_c  TYPE STANDARD TABLE OF ty_su24_prop,
+        lt_usobt_s  TYPE STANDARD TABLE OF ty_su24_prop,
+        lv_chk_ok   TYPE abap_bool,
+        lv_chk_err  TYPE string.
+
   IF lt_menu_tcodes IS NOT INITIAL.
-    DATA: lt_tcd_sel     TYPE RANGE OF sytcode,
-          lt_su24_y_c    TYPE HASHED TABLE OF ty_su24_key WITH UNIQUE KEY name object,
-          lt_su24_y_s    TYPE HASHED TABLE OF ty_su24_key WITH UNIQUE KEY name object.
     lt_tcd_sel = VALUE #( FOR tc IN lt_menu_tcodes ( sign = 'I' option = 'EQ' low = tc ) ).
 
     SELECT name, object, okflag FROM usobx_c
@@ -1234,7 +1271,7 @@ FORM add_selected_auths_to_role.
     IF lt_su24_y_c IS NOT INITIAL.
       SELECT name, object, field, low, high FROM usobt_c
         WHERE name IN @lt_tcd_sel AND type = 'TR'
-        INTO TABLE @DATA(lt_usobt_c).
+        INTO TABLE @lt_usobt_c.
       LOOP AT lt_usobt_c INTO DATA(ls_utc).
         IF NOT line_exists( lt_su24_y_c[ name = ls_utc-name object = ls_utc-object ] )
            OR ls_utc-object = 'S_TCODE'.
@@ -1248,27 +1285,11 @@ FORM add_selected_auths_to_role.
            AND ( ls_utc-low IS INITIAL OR ls_utc-low = '-1' OR ls_utc-low = '$' ).
           CONTINUE.
         ENDIF.
-        IF ls_utc-low IS NOT INITIAL AND ls_utc-low <> '-1' AND ls_utc-low <> '$'.
-          lv_chk_val = COND #( WHEN ls_utc-low = gc_blank_val THEN space ELSE ls_utc-low ).
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_utc-object
-            ID 'AUTH_FIELD' FIELD ls_utc-field
-            ID 'AUTH_VALUE' FIELD lv_chk_val.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL) for SU24 proposal { ls_utc-object } / { ls_utc-field } = '{ ls_utc-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
-            RETURN.
-          ENDIF.
-        ENDIF.
-        IF ls_utc-high IS NOT INITIAL.
-          lv_chk_val = COND #( WHEN ls_utc-high = gc_blank_val THEN space ELSE ls_utc-high ).
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_utc-object
-            ID 'AUTH_FIELD' FIELD ls_utc-field
-            ID 'AUTH_VALUE' FIELD lv_chk_val.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL) for SU24 proposal { ls_utc-object } / { ls_utc-field } = '{ ls_utc-high }'.| TYPE 'S' DISPLAY LIKE 'E'.
-            RETURN.
-          ENDIF.
+        PERFORM check_s_user_val_nonorg USING ls_utc-object ls_utc-field ls_utc-low ls_utc-high
+                                      CHANGING lv_chk_ok lv_chk_err.
+        IF lv_chk_ok = abap_false.
+          MESSAGE |{ lv_chk_err } (SU24 proposal { ls_utc-name })| TYPE 'S' DISPLAY LIKE 'E'.
+          RETURN.
         ENDIF.
       ENDLOOP.
     ENDIF.
@@ -1276,7 +1297,7 @@ FORM add_selected_auths_to_role.
     IF lt_su24_y_s IS NOT INITIAL.
       SELECT name, object, field, low, high FROM usobt
         WHERE name IN @lt_tcd_sel AND type = 'TR'
-        INTO TABLE @DATA(lt_usobt_s).
+        INTO TABLE @lt_usobt_s.
       LOOP AT lt_usobt_s INTO DATA(ls_uts).
         IF NOT line_exists( lt_su24_y_s[ name = ls_uts-name object = ls_uts-object ] )
            OR ls_uts-object = 'S_TCODE'.
@@ -1290,27 +1311,11 @@ FORM add_selected_auths_to_role.
            AND ( ls_uts-low IS INITIAL OR ls_uts-low = '-1' OR ls_uts-low = '$' ).
           CONTINUE.
         ENDIF.
-        IF ls_uts-low IS NOT INITIAL AND ls_uts-low <> '-1' AND ls_uts-low <> '$'.
-          lv_chk_val = COND #( WHEN ls_uts-low = gc_blank_val THEN space ELSE ls_uts-low ).
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_uts-object
-            ID 'AUTH_FIELD' FIELD ls_uts-field
-            ID 'AUTH_VALUE' FIELD lv_chk_val.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL) for SU24 default { ls_uts-object } / { ls_uts-field } = '{ ls_uts-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
-            RETURN.
-          ENDIF.
-        ENDIF.
-        IF ls_uts-high IS NOT INITIAL.
-          lv_chk_val = COND #( WHEN ls_uts-high = gc_blank_val THEN space ELSE ls_uts-high ).
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_uts-object
-            ID 'AUTH_FIELD' FIELD ls_uts-field
-            ID 'AUTH_VALUE' FIELD lv_chk_val.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL) for SU24 default { ls_uts-object } / { ls_uts-field } = '{ ls_uts-high }'.| TYPE 'S' DISPLAY LIKE 'E'.
-            RETURN.
-          ENDIF.
+        PERFORM check_s_user_val_nonorg USING ls_uts-object ls_uts-field ls_uts-low ls_uts-high
+                                      CHANGING lv_chk_ok lv_chk_err.
+        IF lv_chk_ok = abap_false.
+          MESSAGE |{ lv_chk_err } (SU24 default { ls_uts-name })| TYPE 'S' DISPLAY LIKE 'E'.
+          RETURN.
         ENDIF.
       ENDLOOP.
     ENDIF.
@@ -1344,13 +1349,66 @@ FORM add_selected_auths_to_role.
     ENDLOOP.
   ENDIF.
 
+  " When p_star = 'X', verify S_USER_VAL '*' upfront for unmaintained non-org TOBJ fields in SU24 objects
+  IF p_star = abap_true AND ( lt_su24_y_c IS NOT INITIAL OR lt_su24_y_s IS NOT INITIAL ).
+    DATA(lv_su24_prop_maint) = abap_false.
+    LOOP AT lt_su24_y_c INTO DATA(ls_s24c) WHERE object <> 'S_TCODE'.
+      LOOP AT lt_pre_tobj_flds INTO DATA(ls_su_f) WHERE object = ls_s24c-object.
+        READ TABLE lt_usorg INTO DATA(ls_uo_24) WITH TABLE KEY field = ls_su_f-field.
+        IF sy-subrc = 0 AND ls_uo_24-varbl IS NOT INITIAL.
+          CONTINUE.
+        ENDIF.
+        lv_su24_prop_maint = abap_false.
+        LOOP AT lt_usobt_c INTO ls_utc
+          WHERE name = ls_s24c-name AND object = ls_s24c-object AND field = ls_su_f-field.
+          IF ( ls_utc-low IS NOT INITIAL AND ls_utc-low <> '-1' AND ls_utc-low <> '$' )
+             OR ls_utc-high IS NOT INITIAL.
+            lv_su24_prop_maint = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_su24_prop_maint = abap_false.
+          PERFORM check_s_user_val_nonorg USING ls_su_f-object ls_su_f-field '*' space
+                                        CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (open SU24 field { ls_s24c-name })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+    LOOP AT lt_su24_y_s INTO DATA(ls_s24s) WHERE object <> 'S_TCODE'.
+      LOOP AT lt_pre_tobj_flds INTO ls_su_f WHERE object = ls_s24s-object.
+        READ TABLE lt_usorg INTO ls_uo_24 WITH TABLE KEY field = ls_su_f-field.
+        IF sy-subrc = 0 AND ls_uo_24-varbl IS NOT INITIAL.
+          CONTINUE.
+        ENDIF.
+        lv_su24_prop_maint = abap_false.
+        LOOP AT lt_usobt_s INTO ls_uts
+          WHERE name = ls_s24s-name AND object = ls_s24s-object AND field = ls_su_f-field.
+          IF ( ls_uts-low IS NOT INITIAL AND ls_uts-low <> '-1' AND ls_uts-low <> '$' )
+             OR ls_uts-high IS NOT INITIAL.
+            lv_su24_prop_maint = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+        IF lv_su24_prop_maint = abap_false.
+          PERFORM check_s_user_val_nonorg USING ls_su_f-object ls_su_f-field '*' space
+                                        CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (open SU24 field { ls_s24s-name })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+  ENDIF.
+
   " Enforce S_USER_VAL and S_USER_TCD for every TCode, SU53 field/value, and DUMMY blank fields
   LOOP AT lt_menu_tcodes INTO DATA(lv_chk_tc).
-    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-      ID 'OBJECT'     FIELD 'S_TCODE'
-      ID 'AUTH_FIELD' FIELD 'TCD'
-      ID 'AUTH_VALUE' FIELD lv_chk_tc.
-    IF sy-subrc <> 0.
+    PERFORM check_s_user_val_nonorg USING 'S_TCODE' 'TCD' lv_chk_tc space
+                                  CHANGING lv_chk_ok lv_chk_err.
+    IF lv_chk_ok = abap_false.
       MESSAGE |No authorization (S_USER_VAL) to assign transaction { lv_chk_tc } (S_TCODE).| TYPE 'S' DISPLAY LIKE 'E'.
       RETURN.
     ENDIF.
@@ -1374,42 +1432,42 @@ FORM add_selected_auths_to_role.
       ENDIF.
     ELSE.
       LOOP AT ls_chk_cb-values INTO DATA(ls_chk_v).
-        lv_chk_val = COND #( WHEN ls_chk_v-low = gc_blank_val THEN space ELSE ls_chk_v-low ).
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD ls_chk_cb-object
-          ID 'AUTH_FIELD' FIELD ls_chk_v-field
-          ID 'AUTH_VALUE' FIELD lv_chk_val.
-        IF sy-subrc <> 0.
-          MESSAGE |No authorization (S_USER_VAL) for { ls_chk_cb-object } / { ls_chk_v-field } = '{ ls_chk_v-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
+        PERFORM check_s_user_val_nonorg USING ls_chk_cb-object ls_chk_v-field ls_chk_v-low space
+                                      CHANGING lv_chk_ok lv_chk_err.
+        IF lv_chk_ok = abap_false.
+          MESSAGE lv_chk_err TYPE 'S' DISPLAY LIKE 'E'.
           RETURN.
         ENDIF.
       ENDLOOP.
       LOOP AT ls_chk_cb-org_fields INTO DATA(ls_chk_o).
-        lv_chk_val = COND #( WHEN ls_chk_o-low = gc_blank_val THEN space ELSE ls_chk_o-low ).
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD ls_chk_cb-object
-          ID 'AUTH_FIELD' FIELD ls_chk_o-field
-          ID 'AUTH_VALUE' FIELD lv_chk_val.
-        IF sy-subrc <> 0.
-          MESSAGE |No authorization (S_USER_VAL) for { ls_chk_cb-object } / { ls_chk_o-field } = '{ ls_chk_o-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
+        READ TABLE lt_usorg INTO DATA(ls_uo_co) WITH TABLE KEY field = ls_chk_o-field.
+        IF sy-subrc = 0 AND ls_uo_co-varbl IS NOT INITIAL.
+          PERFORM check_s_user_val_org USING ls_uo_co-varbl ls_chk_o-low space
+                                       CHANGING lv_chk_ok lv_chk_err.
+        ELSE.
+          PERFORM check_s_user_val_nonorg USING ls_chk_cb-object ls_chk_o-field ls_chk_o-low space
+                                        CHANGING lv_chk_ok lv_chk_err.
+        ENDIF.
+        IF lv_chk_ok = abap_false.
+          MESSAGE lv_chk_err TYPE 'S' DISPLAY LIKE 'E'.
           RETURN.
         ENDIF.
       ENDLOOP.
     ENDIF.
 
-    " Check S_USER_VAL = space for any unchecked DUMMY non-org TOBJ fields (which fill as gc_blank_val)
+    " Check S_USER_VAL for any unchecked DUMMY non-org TOBJ fields (fill '*' when p_star='X', else space)
+    lv_chk_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE space ).
     LOOP AT lt_pre_tobj_flds INTO DATA(ls_pof) WHERE object = ls_chk_cb-object.
       READ TABLE lt_usorg INTO DATA(ls_uo_pf) WITH TABLE KEY field = ls_pof-field.
       IF sy-subrc = 0 AND ls_uo_pf-varbl IS NOT INITIAL.
         CONTINUE.
       ENDIF.
       IF NOT line_exists( ls_chk_cb-values[ field = ls_pof-field ] ).
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD ls_chk_cb-object
-          ID 'AUTH_FIELD' FIELD ls_pof-field
-          ID 'AUTH_VALUE' FIELD space.
-        IF sy-subrc <> 0.
-          MESSAGE |No authorization (S_USER_VAL) for DUMMY field { ls_chk_cb-object } / { ls_pof-field } = ''''''.| TYPE 'S' DISPLAY LIKE 'E'.
+        PERFORM check_s_user_val_nonorg USING ls_chk_cb-object ls_pof-field lv_chk_val space
+                                      CHANGING lv_chk_ok lv_chk_err.
+        IF lv_chk_ok = abap_false.
+          DATA(lv_dummy_disp) = COND string( WHEN p_star = abap_true THEN '*' ELSE '''''' ).
+          MESSAGE |No authorization (S_USER_VAL) for DUMMY field { ls_chk_cb-object } / { ls_pof-field } = '{ lv_dummy_disp }'.| TYPE 'S' DISPLAY LIKE 'E'.
           RETURN.
         ENDIF.
       ENDIF.
@@ -1420,8 +1478,13 @@ FORM add_selected_auths_to_role.
   " or distribute_org_levels will bind/rebind to $VARBL (lacking concrete G/M/U or not clean S=$VARBL)
   DATA: lt_rebound_flds   TYPE tt_obj_field,
         lt_dist_ov        TYPE HASHED TABLE OF usorg-varbl WITH UNIQUE KEY table_line,
-        lt_role_tobj_flds TYPE tt_obj_field.
-  CLEAR: lt_rebound_flds, lt_dist_ov, lt_role_tobj_flds.
+        lt_role_tobj_flds TYPE tt_obj_field,
+        lv_is_crit_org    TYPE abap_bool,
+        lv_prof_ran       TYPE abap_bool VALUE abap_false,
+        lv_m_org_err      TYPE abap_bool VALUE abap_false,
+        lv_s1_need_gen    TYPE abap_bool VALUE abap_false.
+  CLEAR: lt_rebound_flds, lt_dist_ov, lt_role_tobj_flds,
+         lv_is_crit_org, lv_prof_ran, lv_m_org_err, lv_s1_need_gen.
   LOOP AT lt_org_vals INTO DATA(ls_ov_d).
     INSERT ls_ov_d-varbl INTO TABLE lt_dist_ov.
   ENDLOOP.
@@ -1489,10 +1552,94 @@ FORM add_selected_auths_to_role.
     ENDLOOP.
   ENDIF.
 
-  " HIGH-1 + V5/V6 HIGH-2: On Standalone Role, check S_USER_VAL for existing + new/SU24 objects
-  " sharing new orgs AND check new/SU24 + rebound org objects against ALL pre-existing AGR_1252 values
+  " AUD-H1 (Part A [H1]): Before confirming/committing, check S_USER_VAL on existing Master AGR_1251
+  " values for objects that derive_specific_objects will copy into child roles.
+  IF lt_child_roles IS NOT INITIAL AND lt_pre_tobj_objs IS NOT INITIAL AND lt_pre_1250 IS NOT INITIAL.
+    LOOP AT lt_pre_1250 INTO ls_p50 WHERE object <> 'S_TCODE'.
+      IF NOT line_exists( lt_pre_tobj_objs[ table_line = ls_p50-object ] ).
+        CONTINUE.
+      ENDIF.
+      LOOP AT lt_pre_1251 INTO DATA(ls_p51_h1)
+        WHERE object = ls_p50-object AND auth = ls_p50-auth.
+        READ TABLE lt_usorg INTO DATA(ls_uo_h1) WITH TABLE KEY field = ls_p51_h1-field.
+        IF sy-subrc = 0 AND ls_uo_h1-varbl IS NOT INITIAL.
+          IF ( ls_p51_h1-modified = 'G' OR ls_p51_h1-modified = 'M' OR ls_p51_h1-modified = 'U' )
+             AND ( ( ls_p51_h1-low IS NOT INITIAL AND ls_p51_h1-low <> '-1'
+                     AND ls_p51_h1-low <> '$' AND ls_p51_h1-low <> ls_uo_h1-varbl )
+                   OR ls_p51_h1-high IS NOT INITIAL ).
+            PERFORM check_s_user_val_org USING ls_uo_h1-varbl ls_p51_h1-low ls_p51_h1-high
+                                         CHANGING lv_chk_ok lv_chk_err.
+            IF lv_chk_ok = abap_false.
+              MESSAGE |{ lv_chk_err } (Master { ls_p50-object }/{ ls_p51_h1-field })| TYPE 'S' DISPLAY LIKE 'E'.
+              RETURN.
+            ENDIF.
+          ENDIF.
+        ELSE.
+          IF ls_p51_h1-low IS INITIAL AND ls_p51_h1-high IS INITIAL.
+            IF p_star = abap_true
+               AND NOT ( ls_p51_h1-object = 'S_RFCACL'
+                         AND ( ls_p51_h1-field = 'RFC_SYSID'
+                               OR ls_p51_h1-field = 'RFC_CLIENT'
+                               OR ls_p51_h1-field = 'RFC_USER' ) ).
+              PERFORM check_s_user_val_nonorg USING ls_p51_h1-object ls_p51_h1-field '*' space
+                                            CHANGING lv_chk_ok lv_chk_err.
+              IF lv_chk_ok = abap_false.
+                MESSAGE lv_chk_err TYPE 'S' DISPLAY LIKE 'E'.
+                RETURN.
+              ENDIF.
+            ENDIF.
+          ELSEIF NOT ( ls_p51_h1-high IS INITIAL
+                       AND ( ls_p51_h1-low = '-1' OR ls_p51_h1-low = '$' ) ).
+            PERFORM check_s_user_val_nonorg USING ls_p51_h1-object ls_p51_h1-field
+                                                  ls_p51_h1-low ls_p51_h1-high
+                                          CHANGING lv_chk_ok lv_chk_err.
+            IF lv_chk_ok = abap_false.
+              MESSAGE lv_chk_err TYPE 'S' DISPLAY LIKE 'E'.
+              RETURN.
+            ENDIF.
+          ENDIF.
+        ENDIF.
+      ENDLOOP.
+    ENDLOOP.
+  ENDIF.
+
+  " Part A [M3]: Pre-check S_USER_VAL '*' for active open (blank) non-org rows on target role when p_star='X'
+  IF p_star = abap_true AND lt_pre_1250 IS NOT INITIAL.
+    LOOP AT lt_pre_1251 INTO DATA(ls_p51_bl) WHERE low = space AND high = space.
+      IF NOT line_exists( lt_pre_1250[ object = ls_p51_bl-object auth = ls_p51_bl-auth ] ).
+        CONTINUE.
+      ENDIF.
+      READ TABLE lt_usorg INTO DATA(ls_uo_bl) WITH TABLE KEY field = ls_p51_bl-field.
+      IF sy-subrc = 0 AND ls_uo_bl-varbl IS NOT INITIAL.
+        CONTINUE.
+      ENDIF.
+      IF ls_p51_bl-object = 'S_RFCACL'
+         AND ( ls_p51_bl-field = 'RFC_SYSID'
+               OR ls_p51_bl-field = 'RFC_CLIENT'
+               OR ls_p51_bl-field = 'RFC_USER' ).
+        CONTINUE.
+      ENDIF.
+      IF ls_p51_bl-object = 'S_TCODE' AND ls_p51_bl-field = 'TCD'.
+        AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+        IF sy-subrc <> 0.
+          MESSAGE |No authorization (S_USER_TCD '*') for open S_TCODE on role { lv_target_role }.| TYPE 'S' DISPLAY LIKE 'E'.
+          RETURN.
+        ENDIF.
+      ENDIF.
+      PERFORM check_s_user_val_nonorg USING ls_p51_bl-object ls_p51_bl-field '*' space
+                                    CHANGING lv_chk_ok lv_chk_err.
+      IF lv_chk_ok = abap_false.
+        MESSAGE |{ lv_chk_err } (open field on { lv_target_role })| TYPE 'S' DISPLAY LIKE 'E'.
+        RETURN.
+      ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+  " HIGH-1 + V5/V6 HIGH-2 + Part A [M2]/[M3]: On Standalone Role, use SAP standard $ORGVALUE$/<varbl+1>,
+  " exclude purely decoupled 'G'/'M'/'U' overrides, and include active existing objects in p_star pre-checks
   IF lv_is_master_r = abap_false
-     AND ( lt_org_vals IS NOT INITIAL OR lt_pre_tobj_flds IS NOT INITIAL OR lt_rebound_flds IS NOT INITIAL ).
+     AND ( lt_org_vals IS NOT INITIAL OR lt_pre_tobj_flds IS NOT INITIAL
+           OR lt_rebound_flds IS NOT INITIAL OR p_star = abap_true ).
     SELECT DISTINCT f~object, f~field
       FROM agr_1251 AS f
       INNER JOIN agr_1250 AS h
@@ -1504,16 +1651,47 @@ FORM add_selected_auths_to_role.
         AND h~deleted  = @space AND h~copied <> 'I'
       INTO TABLE @DATA(lt_st_sh_flds).
 
-    DATA lt_st_check_flds TYPE tt_obj_field.
-    CLEAR lt_st_check_flds.
+    DATA: lt_st_act_flds   TYPE tt_obj_field,
+          lt_st_check_flds TYPE tt_obj_field,
+          lt_st_pre_chk    TYPE tt_obj_field.
+    CLEAR: lt_st_act_flds, lt_st_check_flds, lt_st_pre_chk.
+
     LOOP AT lt_st_sh_flds INTO DATA(ls_st_e).
-      INSERT VALUE ty_obj_field( object = ls_st_e-object field = ls_st_e-field ) INTO TABLE lt_st_check_flds.
+      READ TABLE lt_usorg INTO DATA(ls_uo_se) WITH TABLE KEY field = ls_st_e-field.
+      IF sy-subrc <> 0 OR ls_uo_se-varbl IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      DATA(lv_st_uses_v) = xsdbool(
+        line_exists( lt_rebound_flds[ object = ls_st_e-object field = ls_st_e-field ] ) ).
+      IF lv_st_uses_v = abap_false AND lt_pre_1250 IS NOT INITIAL.
+        LOOP AT lt_pre_1250 INTO ls_p50 WHERE object = ls_st_e-object.
+          LOOP AT lt_pre_1251 INTO DATA(ls_st_p51)
+            WHERE object = ls_p50-object AND auth = ls_p50-auth
+              AND field = ls_st_e-field AND low = ls_uo_se-varbl AND high IS INITIAL.
+            lv_st_uses_v = abap_true.
+            EXIT.
+          ENDLOOP.
+          IF lv_st_uses_v = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      IF lv_st_uses_v = abap_true.
+        INSERT VALUE ty_obj_field( object = ls_st_e-object field = ls_st_e-field ) INTO TABLE lt_st_act_flds.
+      ENDIF.
+    ENDLOOP.
+
+    LOOP AT lt_st_act_flds INTO DATA(ls_sta).
+      INSERT ls_sta INTO TABLE lt_st_check_flds.
+      INSERT ls_sta INTO TABLE lt_st_pre_chk.
     ENDLOOP.
     LOOP AT lt_pre_tobj_flds INTO ls_pof.
-      INSERT VALUE ty_obj_field( object = ls_pof-object field = ls_pof-field ) INTO TABLE lt_st_check_flds.
+      INSERT ls_pof INTO TABLE lt_st_check_flds.
+      INSERT ls_pof INTO TABLE lt_st_pre_chk.
     ENDLOOP.
     LOOP AT lt_rebound_flds INTO DATA(ls_rbf).
       INSERT ls_rbf INTO TABLE lt_st_check_flds.
+      INSERT ls_rbf INTO TABLE lt_st_pre_chk.
     ENDLOOP.
 
     IF lt_org_vals IS NOT INITIAL.
@@ -1523,27 +1701,15 @@ FORM add_selected_auths_to_role.
           CONTINUE.
         ENDIF.
         LOOP AT lt_org_vals INTO DATA(ls_ov_sh) WHERE varbl = ls_uo_sh-varbl.
-          lv_chk_val = COND #( WHEN ls_ov_sh-low = gc_blank_val THEN space ELSE ls_ov_sh-low ).
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_sh-object
-            ID 'AUTH_FIELD' FIELD ls_sh-field
-            ID 'AUTH_VALUE' FIELD lv_chk_val.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL) for shared org { ls_sh-object } / { ls_sh-field } = '{ ls_ov_sh-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
+          PERFORM check_s_user_val_org USING ls_uo_sh-varbl ls_ov_sh-low space
+                                       CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (shared org on { ls_sh-object }/{ ls_sh-field })| TYPE 'S' DISPLAY LIKE 'E'.
             RETURN.
           ENDIF.
         ENDLOOP.
       ENDLOOP.
     ENDIF.
-
-    DATA lt_st_pre_chk TYPE tt_obj_field.
-    CLEAR lt_st_pre_chk.
-    LOOP AT lt_pre_tobj_flds INTO ls_pof.
-      INSERT ls_pof INTO TABLE lt_st_pre_chk.
-    ENDLOOP.
-    LOOP AT lt_rebound_flds INTO ls_rbf.
-      INSERT ls_rbf INTO TABLE lt_st_pre_chk.
-    ENDLOOP.
 
     IF lt_st_pre_chk IS NOT INITIAL.
       SELECT varbl, low, high FROM agr_1252
@@ -1554,49 +1720,38 @@ FORM add_selected_auths_to_role.
         IF sy-subrc <> 0 OR ls_uo_sh-varbl IS INITIAL.
           CONTINUE.
         ENDIF.
+        DATA(lv_st_pre_maint) = abap_false.
         LOOP AT lt_st_1252_pre INTO DATA(ls_st_pre_o) WHERE varbl = ls_uo_sh-varbl.
           IF ls_st_pre_o-high IS INITIAL
              AND ( ls_st_pre_o-low IS INITIAL OR ls_st_pre_o-low = '-1' OR ls_st_pre_o-low = '$' ).
             CONTINUE.
           ENDIF.
-          IF ls_st_pre_o-low IS NOT INITIAL AND ls_st_pre_o-low <> '-1' AND ls_st_pre_o-low <> '$'.
-            lv_chk_val = COND #( WHEN ls_st_pre_o-low = gc_blank_val THEN space ELSE ls_st_pre_o-low ).
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD lv_chk_val.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for existing org { ls_pof-object } / { ls_pof-field } = '{ ls_st_pre_o-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
-          ELSEIF ls_st_pre_o-low IS INITIAL AND ls_st_pre_o-high IS NOT INITIAL.
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD space.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for existing org { ls_pof-object } / { ls_pof-field } = ''''''.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
-          ENDIF.
-          IF ls_st_pre_o-high IS NOT INITIAL.
-            lv_chk_val = COND #( WHEN ls_st_pre_o-high = gc_blank_val THEN space ELSE ls_st_pre_o-high ).
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD lv_chk_val.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for existing org { ls_pof-object } / { ls_pof-field } = '{ ls_st_pre_o-high }'.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
+          lv_st_pre_maint = abap_true.
+          PERFORM check_s_user_val_org USING ls_uo_sh-varbl ls_st_pre_o-low ls_st_pre_o-high
+                                       CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (existing org on { ls_pof-object }/{ ls_pof-field })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
           ENDIF.
         ENDLOOP.
+        IF line_exists( lt_org_vals[ varbl = ls_uo_sh-varbl ] ).
+          lv_st_pre_maint = abap_true.
+        ENDIF.
+        PERFORM is_critical_org_var USING ls_uo_sh-varbl CHANGING lv_is_crit_org.
+        IF p_star = abap_true AND lv_st_pre_maint = abap_false AND lv_is_crit_org = abap_false.
+          PERFORM check_s_user_val_org USING ls_uo_sh-varbl '*' space
+                                       CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (auto '*' on role { lv_target_role })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
+          ENDIF.
+        ENDIF.
       ENDLOOP.
     ENDIF.
   ENDIF.
 
-  " AUD-C3 + HIGH-1 + MED-3 + V6 Fix: On Master with Derived Roles, verify S_USER_VAL for Master's own
-  " AGR_1252 (new/rebound), Child pre-existing AGR_1252 (new/rebound on Master OR Child), and D3 '*'
+  " AUD-C3 + HIGH-1 + MED-3 + V6 Fix: On Master with Derived Roles, verify S_USER_VAL ($ORGVALUE$)
+  " for Master AGR_1252, Child AGR_1252, non-decoupled orgs, open non-org rows, and D3 '*' (excl. $RFC_*)
   IF lt_child_roles IS NOT INITIAL.
     DATA lt_m_pre_chk TYPE tt_obj_field.
     CLEAR lt_m_pre_chk.
@@ -1620,36 +1775,11 @@ FORM add_selected_auths_to_role.
              AND ( ls_m_pre_o-low IS INITIAL OR ls_m_pre_o-low = '-1' OR ls_m_pre_o-low = '$' ).
             CONTINUE.
           ENDIF.
-          IF ls_m_pre_o-low IS NOT INITIAL AND ls_m_pre_o-low <> '-1' AND ls_m_pre_o-low <> '$'.
-            lv_chk_val = COND #( WHEN ls_m_pre_o-low = gc_blank_val THEN space ELSE ls_m_pre_o-low ).
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD lv_chk_val.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for master org { ls_pof-object } / { ls_pof-field } = '{ ls_m_pre_o-low }'.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
-          ELSEIF ls_m_pre_o-low IS INITIAL AND ls_m_pre_o-high IS NOT INITIAL.
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD space.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for master org { ls_pof-object } / { ls_pof-field } = ''''''.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
-          ENDIF.
-          IF ls_m_pre_o-high IS NOT INITIAL.
-            lv_chk_val = COND #( WHEN ls_m_pre_o-high = gc_blank_val THEN space ELSE ls_m_pre_o-high ).
-            AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-              ID 'OBJECT'     FIELD ls_pof-object
-              ID 'AUTH_FIELD' FIELD ls_pof-field
-              ID 'AUTH_VALUE' FIELD lv_chk_val.
-            IF sy-subrc <> 0.
-              MESSAGE |No authorization (S_USER_VAL) for master org { ls_pof-object } / { ls_pof-field } = '{ ls_m_pre_o-high }'.| TYPE 'S' DISPLAY LIKE 'E'.
-              RETURN.
-            ENDIF.
+          PERFORM check_s_user_val_org USING ls_uo_sh-varbl ls_m_pre_o-low ls_m_pre_o-high
+                                       CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (master org on { ls_pof-object }/{ ls_pof-field })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
           ENDIF.
         ENDLOOP.
       ENDLOOP.
@@ -1667,7 +1797,25 @@ FORM add_selected_auths_to_role.
       INTO TABLE @DATA(lt_m_act_flds).
     LOOP AT lt_m_act_flds INTO DATA(ls_mf).
       READ TABLE lt_usorg INTO DATA(ls_uo_d3) WITH TABLE KEY field = ls_mf-field.
-      IF sy-subrc = 0 AND ls_uo_d3-varbl IS NOT INITIAL.
+      IF sy-subrc <> 0 OR ls_uo_d3-varbl IS INITIAL.
+        CONTINUE.
+      ENDIF.
+      DATA(lv_m_uses_v) = xsdbool(
+        line_exists( lt_rebound_flds[ object = ls_mf-object field = ls_mf-field ] ) ).
+      IF lv_m_uses_v = abap_false AND lt_pre_1250 IS NOT INITIAL.
+        LOOP AT lt_pre_1250 INTO ls_p50 WHERE object = ls_mf-object.
+          LOOP AT lt_pre_1251 INTO DATA(ls_m_p51)
+            WHERE object = ls_p50-object AND auth = ls_p50-auth
+              AND field = ls_mf-field AND low = ls_uo_d3-varbl AND high IS INITIAL.
+            lv_m_uses_v = abap_true.
+            EXIT.
+          ENDLOOP.
+          IF lv_m_uses_v = abap_true.
+            EXIT.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
+      IF lv_m_uses_v = abap_true.
         INSERT VALUE ty_d3_pair(
           object = ls_mf-object field = ls_mf-field varbl = ls_uo_d3-varbl )
           INTO TABLE lt_d3_pairs.
@@ -1775,6 +1923,39 @@ FORM add_selected_auths_to_role.
           ENDIF.
         ENDLOOP.
       ENDLOOP.
+
+      IF p_star = abap_true.
+        LOOP AT lt_ch_pre_1251 INTO DATA(ls_c51_bl) WHERE low = space AND high = space.
+          IF NOT line_exists( lt_ch_pre_1250[ agr_name = ls_c51_bl-agr_name
+                                              object   = ls_c51_bl-object
+                                              auth     = ls_c51_bl-auth ] ).
+            CONTINUE.
+          ENDIF.
+          READ TABLE lt_usorg INTO ls_uo_bl WITH TABLE KEY field = ls_c51_bl-field.
+          IF sy-subrc = 0 AND ls_uo_bl-varbl IS NOT INITIAL.
+            CONTINUE.
+          ENDIF.
+          IF ls_c51_bl-object = 'S_RFCACL'
+             AND ( ls_c51_bl-field = 'RFC_SYSID'
+                   OR ls_c51_bl-field = 'RFC_CLIENT'
+                   OR ls_c51_bl-field = 'RFC_USER' ).
+            CONTINUE.
+          ENDIF.
+          IF ls_c51_bl-object = 'S_TCODE' AND ls_c51_bl-field = 'TCD'.
+            AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+            IF sy-subrc <> 0.
+              MESSAGE |No authorization (S_USER_TCD '*') for open S_TCODE on derived role { ls_c51_bl-agr_name }.| TYPE 'S' DISPLAY LIKE 'E'.
+              RETURN.
+            ENDIF.
+          ENDIF.
+          PERFORM check_s_user_val_nonorg USING ls_c51_bl-object ls_c51_bl-field '*' space
+                                        CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (open field on { ls_c51_bl-agr_name })| TYPE 'S' DISPLAY LIKE 'E'.
+            RETURN.
+          ENDIF.
+        ENDLOOP.
+      ENDIF.
     ENDIF.
 
     SELECT agr_name, varbl, low, high FROM agr_1252
@@ -1790,7 +1971,28 @@ FORM add_selected_auths_to_role.
       ENDLOOP.
       LOOP AT lt_ch_act_flds INTO DATA(ls_caf) WHERE agr_name = lv_ch_pre.
         READ TABLE lt_usorg INTO ls_uo_d3 WITH TABLE KEY field = ls_caf-field.
-        IF sy-subrc = 0 AND ls_uo_d3-varbl IS NOT INITIAL.
+        IF sy-subrc <> 0 OR ls_uo_d3-varbl IS INITIAL.
+          CONTINUE.
+        ENDIF.
+        DATA(lv_ch_uses_v) = xsdbool(
+          line_exists( lt_ch_rebound_flds[
+            agr_name = lv_ch_pre object = ls_caf-object field = ls_caf-field ] ) ).
+        IF lv_ch_uses_v = abap_false AND lt_ch_pre_1250 IS NOT INITIAL.
+          LOOP AT lt_ch_pre_1250 INTO ls_c50
+            WHERE agr_name = lv_ch_pre AND object = ls_caf-object.
+            LOOP AT lt_ch_pre_1251 INTO ls_c51_rb
+              WHERE agr_name = ls_c50-agr_name AND object = ls_c50-object
+                AND auth = ls_c50-auth AND field = ls_caf-field
+                AND low = ls_uo_d3-varbl AND high IS INITIAL.
+              lv_ch_uses_v = abap_true.
+              EXIT.
+            ENDLOOP.
+            IF lv_ch_uses_v = abap_true.
+              EXIT.
+            ENDIF.
+          ENDLOOP.
+        ENDIF.
+        IF lv_ch_uses_v = abap_true.
           INSERT VALUE ty_d3_pair(
             object = ls_caf-object field = ls_caf-field varbl = ls_uo_d3-varbl )
             INTO TABLE lt_ch_chk_pairs.
@@ -1810,52 +2012,63 @@ FORM add_selected_auths_to_role.
              OR ls_c1252p-high IS NOT INITIAL.
             lv_ch_pre_maint = abap_true.
             IF lv_is_new_obj_p = abap_true.
-              IF ls_c1252p-low IS NOT INITIAL AND ls_c1252p-low <> '-1' AND ls_c1252p-low <> '$'.
-                lv_chk_val = COND #( WHEN ls_c1252p-low = gc_blank_val THEN space ELSE ls_c1252p-low ).
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD ls_d3p-object
-                  ID 'AUTH_FIELD' FIELD ls_d3p-field
-                  ID 'AUTH_VALUE' FIELD lv_chk_val.
-                IF sy-subrc <> 0.
-                  MESSAGE |No authorization (S_USER_VAL) for derived org { ls_d3p-object } / { ls_d3p-field } = '{ ls_c1252p-low }' ({ lv_ch_pre }).| TYPE 'S' DISPLAY LIKE 'E'.
-                  RETURN.
-                ENDIF.
-              ELSEIF ls_c1252p-low IS INITIAL AND ls_c1252p-high IS NOT INITIAL.
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD ls_d3p-object
-                  ID 'AUTH_FIELD' FIELD ls_d3p-field
-                  ID 'AUTH_VALUE' FIELD space.
-                IF sy-subrc <> 0.
-                  MESSAGE |No authorization (S_USER_VAL) for derived org { ls_d3p-object } / { ls_d3p-field } = '''''' ({ lv_ch_pre }).| TYPE 'S' DISPLAY LIKE 'E'.
-                  RETURN.
-                ENDIF.
-              ENDIF.
-              IF ls_c1252p-high IS NOT INITIAL.
-                lv_chk_val = COND #( WHEN ls_c1252p-high = gc_blank_val THEN space ELSE ls_c1252p-high ).
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD ls_d3p-object
-                  ID 'AUTH_FIELD' FIELD ls_d3p-field
-                  ID 'AUTH_VALUE' FIELD lv_chk_val.
-                IF sy-subrc <> 0.
-                  MESSAGE |No authorization (S_USER_VAL) for derived org { ls_d3p-object } / { ls_d3p-field } = '{ ls_c1252p-high }' ({ lv_ch_pre }).| TYPE 'S' DISPLAY LIKE 'E'.
-                  RETURN.
-                ENDIF.
+              PERFORM check_s_user_val_org USING ls_d3p-varbl ls_c1252p-low ls_c1252p-high
+                                           CHANGING lv_chk_ok lv_chk_err.
+              IF lv_chk_ok = abap_false.
+                MESSAGE |{ lv_chk_err } (derived role { lv_ch_pre })| TYPE 'S' DISPLAY LIKE 'E'.
+                RETURN.
               ENDIF.
             ENDIF.
           ENDIF.
         ENDLOOP.
-        IF lv_ch_pre_maint = abap_false.
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_d3p-object
-            ID 'AUTH_FIELD' FIELD ls_d3p-field
-            ID 'AUTH_VALUE' FIELD '*'.
-          IF sy-subrc <> 0.
-            MESSAGE |No authorization (S_USER_VAL '*') to auto-default unmaintained org level { ls_d3p-varbl } ({ ls_d3p-object }/{ ls_d3p-field }) on derived role { lv_ch_pre }.| TYPE 'S' DISPLAY LIKE 'E'.
+        PERFORM is_critical_org_var USING ls_d3p-varbl CHANGING lv_is_crit_org.
+        IF p_star = abap_true AND lv_ch_pre_maint = abap_false AND lv_is_crit_org = abap_false.
+          PERFORM check_s_user_val_org USING ls_d3p-varbl '*' space
+                                       CHANGING lv_chk_ok lv_chk_err.
+          IF lv_chk_ok = abap_false.
+            MESSAGE |{ lv_chk_err } (auto '*' on derived role { lv_ch_pre })| TYPE 'S' DISPLAY LIKE 'E'.
             RETURN.
           ENDIF.
         ENDIF.
       ENDLOOP.
     ENDLOOP.
+  ENDIF.
+
+  IF p_test = abap_true.
+    DATA: lv_tst_col      TYPE char10,
+          lv_tst_msg      TYPE char200,
+          lv_tst_act      TYPE char01,
+          lv_tst_noa      TYPE char01,
+          lv_tst_tc_valid TYPE i,
+          lv_tst_tc_inv   TYPE i,
+          lt_tst_tc       TYPE HASHED TABLE OF tstc-tcode WITH UNIQUE KEY table_line.
+    CLEAR: lv_tst_col, lv_tst_msg, lv_tst_act, lv_tst_noa,
+           lv_tst_tc_valid, lv_tst_tc_inv, lt_tst_tc.
+    IF lt_menu_tcodes IS NOT INITIAL.
+      SELECT tcode FROM tstc
+        FOR ALL ENTRIES IN @lt_menu_tcodes
+        WHERE tcode = @lt_menu_tcodes-table_line
+        INTO TABLE @lt_tst_tc.
+      LOOP AT lt_menu_tcodes INTO DATA(lv_ttc).
+        IF line_exists( lt_tst_tc[ table_line = lv_ttc ] ).
+          lv_tst_tc_valid = lv_tst_tc_valid + 1.
+        ELSE.
+          lv_tst_tc_inv = lv_tst_tc_inv + 1.
+        ENDIF.
+      ENDLOOP.
+    ENDIF.
+    CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+      EXPORTING
+        activity_group        = lv_target_role
+      IMPORTING
+        message_text          = lv_tst_msg
+        recommended_action    = lv_tst_act
+        led_color             = lv_tst_col
+        no_authorization_data = lv_tst_noa
+      EXCEPTIONS
+        OTHERS                = 1.
+    MESSAGE |[Simulation] Target: { lv_target_role }; LED={ lv_tst_col }; Derived={ lines( lt_child_roles ) }; TCodes={ lv_tst_tc_valid }/{ lv_tst_tc_inv } inv; Objs={ lines( lt_sel_combos ) }; Orgs={ lines( lt_org_vals ) }. No DB changes.| TYPE 'S'.
+    RETURN.
   ENDIF.
 
   IF lt_child_roles IS NOT INITIAL.
@@ -1901,31 +2114,64 @@ FORM add_selected_auths_to_role.
       ROLLBACK WORK.
       RETURN.
     ENDIF.
+
+    DATA(lv_s1_allow_star) = xsdbool( lt_sel_combos IS INITIAL AND lt_org_vals IS INITIAL ).
+    CLEAR lv_s1_need_gen.
     IF lv_menu_added > 0.
       COMMIT WORK AND WAIT.
-      " Profile merge 'M': brings in SU24 default authorization objects for the new TCodes
-      PERFORM generate_role_profile USING lv_target_role 'M' abap_true abap_false CHANGING lv_gen_subrc.
+      lv_s1_need_gen = abap_true.
+    ELSEIF lv_menu_failed > 0 AND lv_s1_allow_star = abap_true.
+      MESSAGE |No transaction was added to the menu of role { lv_target_role }:{ lv_failed_txt }| TYPE 'S' DISPLAY LIKE 'E'.
+      RETURN.
+    ELSEIF lv_menu_failed = 0.
+      DATA: lv_s1_col TYPE char10,
+            lv_s1_msg TYPE char200,
+            lv_s1_act TYPE char01,
+            lv_s1_noa TYPE char01.
+      CLEAR: lv_s1_col, lv_s1_msg, lv_s1_act, lv_s1_noa.
+      CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+        EXPORTING
+          activity_group        = lv_target_role
+        IMPORTING
+          message_text          = lv_s1_msg
+          recommended_action    = lv_s1_act
+          led_color             = lv_s1_col
+          no_authorization_data = lv_s1_noa
+        EXCEPTIONS
+          OTHERS                = 1.
+      IF lv_s1_col <> 'GREEN' AND lv_s1_noa <> 'X'.
+        lv_s1_need_gen = abap_true.
+      ENDIF.
+    ENDIF.
+
+    IF lv_s1_need_gen = abap_true.
+      " Part B [MED-1]: On Master, merge 'M' WITHOUT '*' first so unmaintained orgs never get '*'
+      DATA(lv_s1_merge_star) = xsdbool( lv_is_master_r = abap_false AND lv_s1_allow_star = abap_true ).
+      PERFORM generate_role_profile USING lv_target_role 'M' lv_s1_merge_star abap_false CHANGING lv_gen_subrc.
       IF lv_gen_subrc <> 0.
         lv_gen_failed = abap_true.
       ELSE.
         COMMIT WORK AND WAIT.
+        IF lv_s1_merge_star = abap_true.
+          lv_prof_ran = abap_true.
+        ENDIF.
       ENDIF.
-      " SU53-H4: Sync any newly merged Master Org Levels to '-1'; if changed & Step 2 won't run, re-gen for GREEN LED
+      " SU53-H4 + Part B [MED-3]: Sync Master orgs to '-1'; if no Step 2, compile GREEN cleanly
       IF lv_is_master_r = abap_true.
-        CLEAR lv_m_org_mod.
-        PERFORM ensure_master_org_levels USING lv_target_role CHANGING lv_m_org_mod.
-        IF lv_m_org_mod = abap_true AND lt_sel_combos IS INITIAL AND lt_org_vals IS INITIAL.
+        CLEAR: lv_m_org_mod, lv_m_org_err.
+        PERFORM ensure_master_org_levels USING lv_target_role CHANGING lv_m_org_mod lv_m_org_err.
+        IF lv_m_org_err = abap_true.
+          lv_gen_failed = abap_true.
+        ELSEIF lv_s1_allow_star = abap_true AND lv_gen_failed = abap_false.
           PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
           IF lv_gen_subrc <> 0.
             lv_gen_failed = abap_true.
           ELSE.
             COMMIT WORK AND WAIT.
+            lv_prof_ran = abap_true.
           ENDIF.
         ENDIF.
       ENDIF.
-    ELSEIF lv_menu_failed > 0 AND lt_sel_combos IS INITIAL AND lt_org_vals IS INITIAL.
-      MESSAGE |No transaction was added to the menu of role { lv_target_role }:{ lv_failed_txt }| TYPE 'S' DISPLAY LIKE 'E'.
-      RETURN.
     ENDIF.
   ENDIF.
 
@@ -2097,10 +2343,7 @@ FORM add_selected_auths_to_role.
             WHERE object = ls_combo-object AND auth = lv_merge_auth
               AND deleted = space AND copied <> 'I'.
             lv_auth = <ls_ad>-auth.
-            IF <ls_ad>-modified <> 'U'.
-              <ls_ad>-modified = 'M'.
-            ENDIF.
-            lv_fld_mod = <ls_ad>-modified.
+            lv_fld_mod = COND #( WHEN <ls_ad>-modified = 'U' THEN 'U' ELSE 'M' ).
             EXIT.
           ENDLOOP.
         ELSE.
@@ -2123,13 +2366,13 @@ FORM add_selected_auths_to_role.
           APPEND VALUE ty_role_obj( object = ls_combo-object auth = lv_auth ) TO lt_touched_auths.
         ENDIF.
 
+        DATA(lv_inst_flds_mod) = abap_false.
         LOOP AT ls_combo-values INTO DATA(ls_val).
           CLEAR: lv_found_act, lv_found_emp, lv_found_str.
           LOOP AT lt_field_values ASSIGNING FIELD-SYMBOL(<ls_fv>)
             WHERE object = ls_combo-object AND auth = lv_auth
               AND field = ls_val-field AND low = ls_val-low AND high = space
               AND deleted = space AND copied <> 'I'.
-            <ls_fv>-modified = lv_fld_mod.
             lv_found_act = abap_true.
             EXIT.
           ENDLOOP.
@@ -2142,7 +2385,8 @@ FORM add_selected_auths_to_role.
               <ls_empty_fv>-high     = space.
               <ls_empty_fv>-modified = lv_fld_mod.
               <ls_empty_fv>-neu      = 'N'.
-              lv_found_emp = abap_true.
+              lv_found_emp           = abap_true.
+              lv_inst_flds_mod       = abap_true.
               EXIT.
             ENDLOOP.
             IF lv_found_emp = abap_false.
@@ -2150,7 +2394,6 @@ FORM add_selected_auths_to_role.
                 WHERE object = ls_combo-object AND auth = lv_auth
                   AND field = ls_val-field AND low = '*' AND high = space
                   AND deleted = space AND copied <> 'I'.
-                <ls_star_fv>-modified = lv_fld_mod.
                 lv_found_str = abap_true.
                 EXIT.
               ENDLOOP.
@@ -2166,18 +2409,30 @@ FORM add_selected_auths_to_role.
                   neu      = 'N'
                   deleted  = ' '
                 ) TO lt_field_values.
+                lv_inst_flds_mod = abap_true.
               ENDIF.
             ENDIF.
             lv_total_added = lv_total_added + 1.
           ENDIF.
         ENDLOOP.
+        IF lv_merge_auth IS NOT INITIAL AND lv_inst_flds_mod = abap_true.
+          LOOP AT lt_auth_data ASSIGNING <ls_ad>
+            WHERE object = ls_combo-object AND auth = lv_auth
+              AND deleted = space AND copied <> 'I'.
+            IF <ls_ad>-modified <> 'U'.
+              <ls_ad>-modified = 'M'.
+            ENDIF.
+            EXIT.
+          ENDLOOP.
+        ENDIF.
       ENDLOOP.
 
       " TOBJ completeness over ALL touched (new AND merged) AUTH instances (MEDIUM-1):
       " - Org fields bind to $VARBL with MODIFIED = 'S' (only if not concrete 'G'/'M'/'U' decoupled)
-      " - Unchecked/empty non-org fields fill with explicit blank gc_blank_val (''''), NEVER '*'!
+      " - Unchecked/empty non-org fields fill with '*' when p_star = 'X', else explicit blank gc_blank_val
+      DATA lv_touch_hdr_mod TYPE tpr_st_mod.
       LOOP AT lt_touched_auths INTO DATA(ls_na).
-        DATA(lv_touch_hdr_mod) = CONV tpr_st_mod( 'U' ).
+        lv_touch_hdr_mod = 'U'.
         LOOP AT lt_auth_data INTO DATA(ls_thdr)
           WHERE object = ls_na-object AND auth = ls_na-auth
             AND deleted = space AND copied <> 'I'.
@@ -2206,6 +2461,7 @@ FORM add_selected_auths_to_role.
         IF ls_tobj_def-fiel9 IS NOT INITIAL. APPEND ls_tobj_def-fiel9 TO lt_def_fields. ENDIF.
         IF ls_tobj_def-fiel0 IS NOT INITIAL. APPEND ls_tobj_def-fiel0 TO lt_def_fields. ENDIF.
 
+        DATA(lv_tobj_mod) = abap_false.
         LOOP AT lt_def_fields INTO DATA(lv_check_fld).
           CLEAR lv_found_fld.
           LOOP AT lt_field_values ASSIGNING FIELD-SYMBOL(<ls_any_fv>)
@@ -2235,19 +2491,19 @@ FORM add_selected_auths_to_role.
                   INSERT ls_uo_m-varbl INTO TABLE lt_tobj_vars.
                 ENDIF.
               ELSE.
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD ls_na-object
-                  ID 'AUTH_FIELD' FIELD lv_check_fld
-                  ID 'AUTH_VALUE' FIELD space.
-                IF sy-subrc <> 0.
+                lv_chk_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE space ).
+                PERFORM check_s_user_val_nonorg USING ls_na-object lv_check_fld lv_chk_val space
+                                              CHANGING lv_chk_ok lv_chk_err.
+                IF lv_chk_ok = abap_false.
                   lv_sval_abort = abap_true.
-                  lv_sval_msg   = |No authorization (S_USER_VAL) for DUMMY field { ls_na-object } / { lv_check_fld } = ''''''.|.
+                  lv_sval_msg   = |{ lv_chk_err } (DUMMY field)|.
                   EXIT.
                 ENDIF.
-                <ls_any_fv>-low      = gc_blank_val.
+                <ls_any_fv>-low      = COND xuval( WHEN p_star = abap_true THEN '*' ELSE gc_blank_val ).
                 <ls_any_fv>-high     = space.
                 <ls_any_fv>-modified = lv_touch_hdr_mod.
                 <ls_any_fv>-neu      = 'O'.
+                lv_tobj_mod          = abap_true.
               ENDIF.
             ENDIF.
           ENDLOOP.
@@ -2263,18 +2519,18 @@ FORM add_selected_auths_to_role.
               lv_m_neu     = 'O'.
               INSERT ls_uo_m-varbl INTO TABLE lt_tobj_vars.
             ELSE.
-              AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                ID 'OBJECT'     FIELD ls_na-object
-                ID 'AUTH_FIELD' FIELD lv_check_fld
-                ID 'AUTH_VALUE' FIELD space.
-              IF sy-subrc <> 0.
+              lv_chk_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE space ).
+              PERFORM check_s_user_val_nonorg USING ls_na-object lv_check_fld lv_chk_val space
+                                            CHANGING lv_chk_ok lv_chk_err.
+              IF lv_chk_ok = abap_false.
                 lv_sval_abort = abap_true.
-                lv_sval_msg   = |No authorization (S_USER_VAL) for DUMMY field { ls_na-object } / { lv_check_fld } = ''''''.|.
+                lv_sval_msg   = |{ lv_chk_err } (DUMMY field)|.
                 EXIT.
               ENDIF.
-              lv_m_def_val = gc_blank_val.
+              lv_m_def_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE gc_blank_val ).
               lv_m_mod     = lv_touch_hdr_mod.
               lv_m_neu     = 'O'.
+              lv_tobj_mod  = abap_true.
             ENDIF.
             APPEND VALUE pt1251(
               object   = ls_na-object
@@ -2292,6 +2548,16 @@ FORM add_selected_auths_to_role.
         ENDLOOP.
         IF lv_sval_abort = abap_true.
           EXIT.
+        ENDIF.
+        IF lv_tobj_mod = abap_true.
+          LOOP AT lt_auth_data ASSIGNING <ls_ad>
+            WHERE object = ls_na-object AND auth = ls_na-auth
+              AND deleted = space AND copied <> 'I'.
+            IF <ls_ad>-modified <> 'U'.
+              <ls_ad>-modified = 'M'.
+            ENDIF.
+            EXIT.
+          ENDLOOP.
         ENDIF.
       ENDLOOP.
 
@@ -2317,12 +2583,13 @@ FORM add_selected_auths_to_role.
       IF lt_org_vals IS NOT INITIAL OR lt_tobj_vars IS NOT INITIAL.
         DATA lt_org_all TYPE tt_pt1252.
         PERFORM save_org_levels USING lv_target_role lt_org_vals lt_tobj_vars lv_is_master_r
+                                      lt_auth_data lt_field_values
                                 CHANGING lt_org_all lv_org_added lv_org_save_err.
         IF lv_org_save_err = abap_true.
           lv_save_err = abap_true.
         ELSEIF lt_org_vals IS NOT INITIAL.
           " C2: Pass lt_new_auths so pre-existing decoupled 'G'/'M'/'U' overrides are NEVER overwritten
-          PERFORM distribute_org_levels USING lt_usorg lt_org_vals lt_org_all lt_new_auths
+          PERFORM distribute_org_levels USING lt_usorg lt_org_vals lt_new_auths
                                         CHANGING lt_auth_data lt_field_values.
         ENDIF.
         lv_total_added = lv_total_added + lv_org_added.
@@ -2392,29 +2659,64 @@ FORM add_selected_auths_to_role.
           EXPORTING
             activity_group = lv_target_role.
 
-        " SU53-H4: Ensure Master Org Levels BEFORE generating profile so PFCG LED stays GREEN!
+        " SU53-H4 + Part B [MED-3]: Ensure Master Org Levels BEFORE generating profile so PFCG LED stays GREEN
         IF lv_is_master_r = abap_true.
-          CLEAR lv_m_org_mod.
-          PERFORM ensure_master_org_levels USING lv_target_role CHANGING lv_m_org_mod.
+          CLEAR: lv_m_org_mod, lv_m_org_err.
+          PERFORM ensure_master_org_levels USING lv_target_role CHANGING lv_m_org_mod lv_m_org_err.
+          IF lv_m_org_err = abap_true.
+            lv_gen_failed = abap_true.
+          ENDIF.
         ENDIF.
 
         " Regenerate profile for target role (also restores rebindable 1251 $VARBL bindings)
-        PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
-        IF lv_gen_subrc <> 0.
-          lv_gen_failed = abap_true.
-        ELSE.
-          COMMIT WORK AND WAIT.
+        IF lv_gen_failed = abap_false.
+          PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
+          IF lv_gen_subrc <> 0.
+            lv_gen_failed = abap_true.
+          ELSE.
+            COMMIT WORK AND WAIT.
+            lv_prof_ran = abap_true.
+          ENDIF.
         ENDIF.
       ENDIF.
     ENDIF.
 
-    " MEDIUM-3: Re-generate Master profile if Step 1 ensure_master_org_levels changed timestamp & Step 2 failed
-    IF lv_is_master_r = abap_true AND lv_m_org_mod = abap_true AND lv_step2_err = abap_true.
+    " Re-generate target profile if Step 1 modified Master/menu and Step 2 failed before compiling profile
+    IF ( ( lv_is_master_r = abap_true AND lv_m_org_mod = abap_true ) OR lv_menu_added > 0 )
+       AND lv_step2_err = abap_true.
       PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
       IF lv_gen_subrc <> 0.
         lv_gen_failed = abap_true.
       ELSE.
         COMMIT WORK AND WAIT.
+        lv_prof_ran = abap_true.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  IF lv_prof_ran = abap_false AND lv_step2_err = abap_false AND lv_gen_failed = abap_false.
+    DATA: lv_p2_col TYPE char10,
+          lv_p2_msg TYPE char200,
+          lv_p2_act TYPE char01,
+          lv_p2_noa TYPE char01.
+    CLEAR: lv_p2_col, lv_p2_msg, lv_p2_act, lv_p2_noa.
+    CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+      EXPORTING
+        activity_group        = lv_target_role
+      IMPORTING
+        message_text          = lv_p2_msg
+        recommended_action    = lv_p2_act
+        led_color             = lv_p2_col
+        no_authorization_data = lv_p2_noa
+      EXCEPTIONS
+        OTHERS                = 1.
+    IF lv_p2_col <> 'GREEN' AND lv_p2_noa <> 'X'.
+      PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
+      IF lv_gen_subrc <> 0.
+        lv_gen_failed = abap_true.
+      ELSE.
+        COMMIT WORK AND WAIT.
+        lv_prof_ran = abap_true.
       ENDIF.
     ENDIF.
   ENDIF.
@@ -2494,7 +2796,8 @@ FORM add_selected_auths_to_role.
                                         lv_failed_txt
                                         lv_gen_failed
                                         lv_obj_count
-                                        lv_total_added.
+                                        lv_total_added
+                                        lv_prof_ran.
   IF lv_step2_err = abap_true AND lv_step2_msg IS NOT INITIAL.
     IF lt_child_roles IS NOT INITIAL.
       MESSAGE |{ lv_step2_msg } (Menu TCodes propagated to derived roles.)| TYPE 'S' DISPLAY LIKE 'E'.
@@ -2767,7 +3070,7 @@ FORM find_safe_auth_for_combo USING    ps_combo     TYPE ty_sel_combo
       ENDIF.
     ENDLOOP.
 
-    IF ( lv_need_add = 0 AND lv_broad_cnt = 0 AND lv_empty_cnt > 0 )
+    IF ( lv_need_add = 0 AND lv_broad_cnt = 0 )
        OR ( lv_need_add = 1 AND lv_empty_cnt = 0 AND lv_broad_cnt = 0 ).
       cv_auth = ls_ad-auth.
       RETURN.
@@ -2840,16 +3143,21 @@ FORM ensure_role_auth USING    pv_object    TYPE tobj-objct
   ev_created = abap_true.
 ENDFORM.
 
-FORM save_org_levels USING    pv_role      TYPE agr_name
-                              pt_new       TYPE tt_org_val
-                              pt_tobj_vars TYPE tt_varbl
-                              pv_is_master TYPE abap_bool
-                     CHANGING ct_all       TYPE tt_pt1252
-                              cv_added     TYPE i
-                              ev_save_err  TYPE abap_bool.
+FORM save_org_levels USING    pv_role         TYPE agr_name
+                              pt_new          TYPE tt_org_val
+                              pt_tobj_vars    TYPE tt_varbl
+                              pv_is_master    TYPE abap_bool
+                              pt_auth_data    TYPE tt_pt1250
+                              pt_field_values TYPE tt_pt1251
+                     CHANGING ct_all          TYPE tt_pt1252
+                              cv_added        TYPE i
+                              ev_save_err     TYPE abap_bool.
   DATA: ls_new         TYPE ty_org_val,
         ls_row         TYPE pt1252,
-        lv_org_changed TYPE abap_bool.
+        lv_org_changed TYPE abap_bool,
+        lv_crit_org    TYPE abap_bool,
+        lv_so_ok       TYPE abap_bool,
+        lv_so_err      TYPE string.
 
   CLEAR: ct_all, cv_added, ev_save_err, lv_org_changed.
 
@@ -2893,11 +3201,20 @@ FORM save_org_levels USING    pv_role      TYPE agr_name
           lv_covered = abap_true.
           EXIT.
         ELSEIF ls_ex_org-high IS NOT INITIAL
-               AND lv_target_val <> gc_blank_val
-               AND lv_target_val >= ls_ex_org-low
-               AND lv_target_val <= ls_ex_org-high.
-          lv_covered = abap_true.
-          EXIT.
+               AND ls_ex_org-low <> '-1'
+               AND ls_ex_org-low <> '$'.
+          IF ( ls_ex_org-low IS INITIAL OR ls_ex_org-low = gc_blank_val )
+             AND ( lv_target_val = gc_blank_val OR lv_target_val <= ls_ex_org-high ).
+            lv_covered = abap_true.
+            EXIT.
+          ELSEIF ls_ex_org-low IS NOT INITIAL
+             AND ls_ex_org-low <> gc_blank_val
+             AND lv_target_val <> gc_blank_val
+             AND lv_target_val >= ls_ex_org-low
+             AND lv_target_val <= ls_ex_org-high.
+            lv_covered = abap_true.
+            EXIT.
+          ENDIF.
         ENDIF.
       ENDLOOP.
 
@@ -2917,16 +3234,35 @@ FORM save_org_levels USING    pv_role      TYPE agr_name
     ENDIF.
   ENDLOOP.
 
-  " Ensure every new TOBJ $VARBL has a corresponding AGR_1252 row (Master='-1', Standalone=space)
+  " Ensure every new TOBJ $VARBL has a corresponding AGR_1252 row (Master='-1', Standalone='*' if p_star='X' & non-critical)
   LOOP AT pt_tobj_vars INTO DATA(lv_tv).
     READ TABLE ct_all TRANSPORTING NO FIELDS WITH KEY varbl = lv_tv.
     IF sy-subrc <> 0.
       CLEAR ls_row.
       ls_row-varbl = lv_tv.
-      ls_row-low   = COND #( WHEN pv_is_master = abap_true THEN '-1' ELSE space ).
-      ls_row-high  = space.
+      IF pv_is_master = abap_true.
+        ls_row-low = '-1'.
+      ELSEIF p_star = abap_true.
+        PERFORM is_critical_org_var USING lv_tv CHANGING lv_crit_org.
+        IF lv_crit_org = abap_true.
+          ls_row-low = space.
+        ELSE.
+          PERFORM check_s_user_val_org USING lv_tv '*' space
+                                       CHANGING lv_so_ok lv_so_err.
+          IF lv_so_ok = abap_false.
+            ev_save_err = abap_true.
+            RETURN.
+          ENDIF.
+          ls_row-low = '*'.
+        ENDIF.
+      ELSE.
+        ls_row-low = space.
+      ENDIF.
+      ls_row-high = space.
       APPEND ls_row TO ct_all.
-      cv_added       = cv_added + 1.
+      IF ls_row-low IS NOT INITIAL.
+        cv_added = cv_added + 1.
+      ENDIF.
       lv_org_changed = abap_true.
     ENDIF.
   ENDLOOP.
@@ -2961,7 +3297,6 @@ ENDFORM.
 
 FORM distribute_org_levels USING    pt_usorg     TYPE tt_usorg
                                     pt_new       TYPE tt_org_val
-                                    pt_all       TYPE tt_pt1252
                                     pt_new_auths TYPE tt_role_obj
                            CHANGING ct_auth      TYPE tt_pt1250
                                     ct_flds      TYPE tt_pt1251.
@@ -3069,13 +3404,14 @@ ENDFORM.
 *& Form ensure_master_org_levels
 *&---------------------------------------------------------------------*
 FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
-                              CHANGING cv_org_mod TYPE abap_bool.
-  DATA: lt_orgs       TYPE tt_pt1252,
-        lt_usorg_chk  TYPE HASHED TABLE OF usorg-varbl WITH UNIQUE KEY table_line,
-        lv_has_ch     TYPE agr_name,
-        lv_save_err   TYPE abap_bool.
+                              CHANGING cv_org_mod TYPE abap_bool
+                                       ev_err     TYPE abap_bool.
+  DATA: lt_orgs      TYPE tt_pt1252,
+        lt_usorg_chk TYPE HASHED TABLE OF usorg-varbl WITH UNIQUE KEY table_line,
+        lv_has_ch    TYPE agr_name,
+        lv_save_err  TYPE abap_bool.
 
-  CLEAR: cv_org_mod, lv_save_err.
+  CLEAR: cv_org_mod, ev_err, lv_save_err.
 
   " Only enforce '-1' Org Level placeholders on true Master Roles (with derived children)
   SELECT SINGLE agr_name FROM agr_define
@@ -3096,6 +3432,7 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
       system_error   = 2
       OTHERS         = 3.
   IF sy-subrc <> 0.
+    ev_err = abap_true.
     RETURN.
   ENDIF.
 
@@ -3111,12 +3448,13 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
       EXPORTING
         activity_group = pv_role.
+    ev_err = abap_true.
     RETURN.
   ENDIF.
 
-  " 1. Any existing org level in Master Role with empty low & high becomes '-1'
+  " 1. Any existing empty / '$' org level in Master Role becomes '-1'
   LOOP AT lt_orgs ASSIGNING FIELD-SYMBOL(<ls_o>).
-    IF ( <ls_o>-low IS INITIAL OR <ls_o>-low = space ) AND <ls_o>-high IS INITIAL.
+    IF ( <ls_o>-low IS INITIAL OR <ls_o>-low = space OR <ls_o>-low = '$' ) AND <ls_o>-high IS INITIAL.
       <ls_o>-low = '-1'.
       cv_org_mod = abap_true.
     ENDIF.
@@ -3177,6 +3515,7 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
       ROLLBACK WORK.
       CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
       cv_org_mod = abap_false.
+      ev_err     = abap_true.
     ELSE.
       CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
         EXPORTING
@@ -3200,7 +3539,8 @@ ENDFORM.
 * while strictly preserving decoupled concrete 'M'/'U' overrides (C2)
 * and honoring SAP TPR_ST_MOD domain ('S'/'G'/'M'/'U').
 *&---------------------------------------------------------------------*
-FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
+FORM restore_role_1251_org_bindings USING    iv_agr_name TYPE agr_name
+                                    CHANGING ev_err      TYPE abap_bool.
   TYPES: BEGIN OF ty_seen_org,
            object TYPE tobj-objct,
            auth   TYPE xuauth,
@@ -3228,7 +3568,7 @@ FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
         lv_save_err     TYPE abap_bool.
 
   CLEAR: lt_pt1251, lt_pt1250, lt_act_hdr, lt_usorg, lt_seen, lt_healed_auths,
-         lv_mod51, lv_mod50, lv_save_err.
+         lv_mod51, lv_mod50, lv_save_err, ev_err.
 
   SELECT field, varbl FROM usorg INTO TABLE @lt_usorg.
   IF lt_usorg IS INITIAL.
@@ -3244,6 +3584,7 @@ FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
       system_error   = 2
       OTHERS         = 3.
   IF sy-subrc <> 0.
+    ev_err = abap_true.
     RETURN.
   ENDIF.
 
@@ -3258,6 +3599,9 @@ FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
       OTHERS            = 2.
 
   IF sy-subrc <> 0 OR lt_pt1250 IS INITIAL.
+    IF sy-subrc = 2.
+      ev_err = abap_true.
+    ENDIF.
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
       EXPORTING
         activity_group = iv_agr_name.
@@ -3282,6 +3626,9 @@ FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
       OTHERS            = 2.
 
   IF sy-subrc <> 0 OR lt_pt1251 IS INITIAL.
+    IF sy-subrc = 2.
+      ev_err = abap_true.
+    ENDIF.
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
       EXPORTING
         activity_group = iv_agr_name.
@@ -3426,6 +3773,7 @@ FORM restore_role_1251_org_bindings USING iv_agr_name TYPE agr_name.
     IF lv_save_err = abap_true.
       ROLLBACK WORK.
       CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      ev_err = abap_true.
     ELSE.
       CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
         EXPORTING
@@ -3702,13 +4050,14 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
         OTHERS                  = 3.
 
     IF sy-subrc <> 0 OR lv_err_flag IS NOT INITIAL.
+      DATA(lv_save_rc) = sy-subrc.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
         EXPORTING
           activity_group = pv_role.
       cv_abort = abap_true.
-      IF sy-subrc = 2 OR lv_err_flag = 'L'.
+      IF lv_save_rc = 2 OR lv_err_flag = 'L'.
         MESSAGE |Role { pv_role } is locked (Edit mode). Please exit Edit mode in PFCG first, then try again.| TYPE 'S' DISPLAY LIKE 'E'.
-      ELSEIF sy-subrc = 1 OR lv_err_flag = 'A'.
+      ELSEIF lv_save_rc = 1 OR lv_err_flag = 'A'.
         MESSAGE |Not authorized to maintain menu for role { pv_role }.| TYPE 'S' DISPLAY LIKE 'E'.
       ELSE.
         MESSAGE |Failed to update menu of role { pv_role } (error flag: { lv_err_flag }).| TYPE 'S' DISPLAY LIKE 'E'.
@@ -3722,30 +4071,34 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
       activity_group = pv_role.
 ENDFORM.
 
-FORM generate_role_profile USING pv_role           TYPE agr_name
-                                 pv_rebuild        TYPE char01
-                                 pv_all_maintained TYPE abap_bool
-                                 pv_caller_locked  TYPE abap_bool
+FORM generate_role_profile USING pv_role          TYPE agr_name
+                                 pv_rebuild       TYPE char01
+                                 pv_allow_star    TYPE abap_bool
+                                 pv_caller_locked TYPE abap_bool
                            CHANGING cv_subrc TYPE sy-subrc.
-  TYPES: BEGIN OF ty_var_objfld,
-           object TYPE tobj-objct,
-           field  TYPE xufield,
-           varbl  TYPE usorg-varbl,
-         END OF ty_var_objfld.
   DATA: lt_return       TYPE bapirettab,
         lt_orgs         TYPE tt_pt1252,
-        lt_var_objflds  TYPE SORTED TABLE OF ty_var_objfld WITH NON-UNIQUE KEY varbl,
         lt_vars_dist    TYPE SORTED TABLE OF usorg-varbl WITH UNIQUE KEY table_line,
         lv_org_mod      TYPE abap_bool,
         lv_save_err     TYPE abap_bool,
-        lv_star_auth_ok TYPE abap_bool VALUE abap_true.
+        lv_rst_err      TYPE abap_bool,
+        lv_crit_org     TYPE abap_bool,
+        lv_sv_ok        TYPE abap_bool,
+        lv_sv_err       TYPE string,
+        lv_star_auth_ok TYPE abap_bool VALUE abap_true,
+        lv_eff_star     TYPE abap_bool.
 
-  CLEAR: cv_subrc, lv_save_err.
+  CLEAR: cv_subrc, lv_save_err, lv_rst_err.
   lv_star_auth_ok = abap_true.
+  lv_eff_star     = xsdbool( p_star = abap_true AND pv_allow_star = abap_true ).
 
   " C4: Restore $VARBL bindings in AGR_1251/1250 BEFORE reading/enqueueing orgs
   IF pv_caller_locked = abap_false.
-    PERFORM restore_role_1251_org_bindings USING pv_role.
+    PERFORM restore_role_1251_org_bindings USING pv_role CHANGING lv_rst_err.
+    IF lv_rst_err = abap_true.
+      cv_subrc = 4.
+      RETURN.
+    ENDIF.
   ENDIF.
 
   IF pv_caller_locked = abap_false.
@@ -3777,10 +4130,9 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
   ENDIF.
 
   " Handle Organizational Levels in AGR_1252 BEFORE compiling profile (prevents YELLOW LED):
-  " - Master Role (with derived children): empty / missing $VARBL -> '-1'
-  " - Derived Role (D3 + AUD-C3): verify S_USER_VAL '*' before defaulting unmaintained variables to '*'
-  " - Standalone Role: add missing $VARBL row with space (never silently wildcard to '*')
-  CLEAR: lt_orgs, lv_org_mod, lt_var_objflds, lt_vars_dist.
+  " - Master Role (with derived children): empty / '$' / missing $VARBL -> '-1'
+  " - Derived / Standalone Role: '*' when p_star='X' and pv_allow_star='X' (non-critical, $ORGVALUE$ '*' passed)
+  CLEAR: lt_orgs, lv_org_mod, lt_vars_dist.
   CALL FUNCTION 'PRGN_1252_READ_ORG_LEVELS'
     EXPORTING
       activity_group    = pv_role
@@ -3819,10 +4171,6 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
              OR ls_ror-high IS NOT INITIAL ).
       CONTINUE.
     ENDIF.
-    INSERT VALUE ty_var_objfld(
-      object = ls_ror-object
-      field  = ls_ror-field
-      varbl  = ls_ror-varbl ) INTO TABLE lt_var_objflds.
     IF ls_ror-low = ls_ror-varbl AND ls_ror-high IS INITIAL.
       INSERT ls_ror-varbl INTO TABLE lt_vars_dist.
     ENDIF.
@@ -3831,45 +4179,22 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
   LOOP AT lt_vars_dist INTO DATA(lv_v_gen).
     READ TABLE lt_orgs WITH KEY varbl = lv_v_gen TRANSPORTING NO FIELDS.
     IF sy-subrc <> 0.
-      IF lv_parent IS NOT INITIAL.
-        DATA(lv_v_star_ok) = abap_true.
-        DATA(lv_v_checked) = abap_false.
-        LOOP AT lt_var_objflds INTO DATA(ls_vof) WHERE varbl = lv_v_gen.
-          lv_v_checked = abap_true.
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_vof-object
-            ID 'AUTH_FIELD' FIELD ls_vof-field
-            ID 'AUTH_VALUE' FIELD '*'.
-          IF sy-subrc <> 0.
-            lv_v_star_ok = abap_false.
+      IF lv_parent IS INITIAL AND lv_child IS NOT INITIAL.
+        APPEND VALUE pt1252( varbl = lv_v_gen low = '-1' high = space ) TO lt_orgs.
+      ELSEIF lv_eff_star = abap_true.
+        PERFORM is_critical_org_var USING lv_v_gen CHANGING lv_crit_org.
+        IF lv_crit_org = abap_true.
+          APPEND VALUE pt1252( varbl = lv_v_gen low = space high = space ) TO lt_orgs.
+        ELSE.
+          PERFORM check_s_user_val_org USING lv_v_gen '*' space
+                                       CHANGING lv_sv_ok lv_sv_err.
+          IF lv_sv_ok = abap_true.
+            APPEND VALUE pt1252( varbl = lv_v_gen low = '*' high = space ) TO lt_orgs.
+          ELSE.
+            lv_star_auth_ok = abap_false.
             EXIT.
           ENDIF.
-        ENDLOOP.
-        IF lv_v_checked = abap_false.
-          SELECT field FROM usorg WHERE varbl = @lv_v_gen INTO TABLE @DATA(lt_vg_fb).
-          IF sy-subrc = 0 AND lt_vg_fb IS NOT INITIAL.
-            LOOP AT lt_vg_fb INTO DATA(lv_vg_fb).
-              AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                ID 'OBJECT'     FIELD '*'
-                ID 'AUTH_FIELD' FIELD lv_vg_fb
-                ID 'AUTH_VALUE' FIELD '*'.
-              IF sy-subrc <> 0.
-                lv_v_star_ok = abap_false.
-                EXIT.
-              ENDIF.
-            ENDLOOP.
-          ELSE.
-            lv_v_star_ok = abap_false.
-          ENDIF.
         ENDIF.
-        IF lv_v_star_ok = abap_true.
-          APPEND VALUE pt1252( varbl = lv_v_gen low = '*' high = space ) TO lt_orgs.
-        ELSE.
-          lv_star_auth_ok = abap_false.
-          APPEND VALUE pt1252( varbl = lv_v_gen low = space high = space ) TO lt_orgs.
-        ENDIF.
-      ELSEIF lv_child IS NOT INITIAL.
-        APPEND VALUE pt1252( varbl = lv_v_gen low = '-1' high = space ) TO lt_orgs.
       ELSE.
         APPEND VALUE pt1252( varbl = lv_v_gen low = space high = space ) TO lt_orgs.
       ENDIF.
@@ -3877,14 +4202,25 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
     ENDIF.
   ENDLOOP.
 
+  IF lv_star_auth_ok = abap_false.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING
+        activity_group = pv_role
+      EXCEPTIONS
+        OTHERS         = 0.
+    cv_subrc = 6.
+    RETURN.
+  ENDIF.
+
   IF lv_parent IS INITIAL AND lv_child IS NOT INITIAL.
     LOOP AT lt_orgs ASSIGNING FIELD-SYMBOL(<ls_org>).
-      IF ( <ls_org>-low IS INITIAL OR <ls_org>-low = space ) AND <ls_org>-high IS INITIAL.
+      IF ( <ls_org>-low IS INITIAL OR <ls_org>-low = space OR <ls_org>-low = '$' )
+         AND <ls_org>-high IS INITIAL.
         <ls_org>-low = '-1'.
         lv_org_mod   = abap_true.
       ENDIF.
     ENDLOOP.
-  ELSEIF lv_parent IS NOT INITIAL.
+  ELSE.
     DATA lt_dist_v TYPE SORTED TABLE OF agr_1252-varbl WITH UNIQUE KEY table_line.
     CLEAR lt_dist_v.
     LOOP AT lt_orgs INTO DATA(ls_ov).
@@ -3907,49 +4243,39 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
                          AND ( low IS INITIAL OR low = '-1' OR low = '$' )
                          AND high IS INITIAL.
         lv_org_mod = abap_true.
-      ELSEIF lv_has_maint_v = abap_false.
-        DATA(lv_dv_star_ok) = abap_true.
-        DATA(lv_dv_checked) = abap_false.
-        LOOP AT lt_var_objflds INTO ls_vof WHERE varbl = lv_dv.
-          lv_dv_checked = abap_true.
-          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-            ID 'OBJECT'     FIELD ls_vof-object
-            ID 'AUTH_FIELD' FIELD ls_vof-field
-            ID 'AUTH_VALUE' FIELD '*'.
-          IF sy-subrc <> 0.
-            lv_dv_star_ok = abap_false.
+      ELSEIF lv_has_maint_v = abap_false AND lv_eff_star = abap_true
+             AND line_exists( lt_vars_dist[ table_line = lv_dv ] ).
+        PERFORM is_critical_org_var USING lv_dv CHANGING lv_crit_org.
+        IF lv_crit_org = abap_true.
+          LOOP AT lt_orgs ASSIGNING <ls_org>
+            WHERE varbl = lv_dv AND ( low = '-1' OR low = '$' ) AND high IS INITIAL.
+            <ls_org>-low = space.
+            lv_org_mod   = abap_true.
+          ENDLOOP.
+        ELSE.
+          PERFORM check_s_user_val_org USING lv_dv '*' space
+                                       CHANGING lv_sv_ok lv_sv_err.
+          IF lv_sv_ok = abap_true.
+            DELETE lt_orgs WHERE varbl = lv_dv.
+            APPEND VALUE pt1252( varbl = lv_dv low = '*' high = space ) TO lt_orgs.
+            lv_org_mod = abap_true.
+          ELSE.
+            lv_star_auth_ok = abap_false.
             EXIT.
           ENDIF.
-        ENDLOOP.
-        IF lv_dv_checked = abap_false.
-          SELECT field FROM usorg WHERE varbl = @lv_dv INTO TABLE @DATA(lt_uof_fb).
-          IF sy-subrc = 0 AND lt_uof_fb IS NOT INITIAL.
-            LOOP AT lt_uof_fb INTO DATA(lv_uof_fb).
-              AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                ID 'OBJECT'     FIELD '*'
-                ID 'AUTH_FIELD' FIELD lv_uof_fb
-                ID 'AUTH_VALUE' FIELD '*'.
-              IF sy-subrc <> 0.
-                lv_dv_star_ok = abap_false.
-                EXIT.
-              ENDIF.
-            ENDLOOP.
-          ELSE.
-            lv_dv_star_ok = abap_false.
-          ENDIF.
-        ENDIF.
-        IF lv_dv_star_ok = abap_true.
-          DELETE lt_orgs WHERE varbl = lv_dv.
-          APPEND VALUE pt1252( varbl = lv_dv low = '*' high = space ) TO lt_orgs.
-          lv_org_mod = abap_true.
-        ELSE.
-          lv_star_auth_ok = abap_false.
-          DELETE lt_orgs WHERE varbl = lv_dv.
-          APPEND VALUE pt1252( varbl = lv_dv low = space high = space ) TO lt_orgs.
-          lv_org_mod = abap_true.
         ENDIF.
       ENDIF.
     ENDLOOP.
+  ENDIF.
+
+  IF lv_star_auth_ok = abap_false.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING
+        activity_group = pv_role
+      EXCEPTIONS
+        OTHERS         = 0.
+    cv_subrc = 6.
+    RETURN.
   ENDIF.
 
   IF lv_org_mod = abap_true.
@@ -3995,44 +4321,58 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
     COMMIT WORK AND WAIT.
   ENDIF.
 
-  " Release lock BEFORE profile generation (which manages its own lock lifecycle)
-  IF pv_caller_locked = abap_false.
-    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
-      EXPORTING
-        activity_group = pv_role.
-  ENDIF.
+  " Always release lock BEFORE profile generation (which manages its own lock lifecycle)
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = pv_role
+    EXCEPTIONS
+      OTHERS         = 0.
 
-  " D3 + AUD-C3: Allow '*' for unmaintained Org Levels on Derived Roles only when S_USER_VAL '*' passed
+  " D3 + D4: Allow '*' for unmaintained Org Levels on Derived/Standalone only when lv_eff_star='X' & $ORGVALUE$ '*' passed
   DATA(lv_fill_org_star) = COND char01(
-    WHEN lv_parent IS NOT INITIAL AND lv_star_auth_ok = abap_true THEN 'X' ELSE ' ' ).
+    WHEN lv_eff_star = abap_true
+         AND ( lv_parent IS NOT INITIAL OR lv_child IS INITIAL )
+         AND lv_star_auth_ok = abap_true
+    THEN 'X' ELSE ' ' ).
+  DATA(lv_do_gen_prof) = COND char01(
+    WHEN pv_allow_star = abap_false AND pv_rebuild = 'M' THEN space ELSE 'X' ).
 
   CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
     EXPORTING
       activity_group        = pv_role
       fill_orgs_with_star   = lv_fill_org_star
-      fill_fields_with_star = space
+      fill_fields_with_star = lv_eff_star
       no_dialog             = 'X'
       rebuild_auth_data     = pv_rebuild
-      generate_profile      = 'X'
+      generate_profile      = lv_do_gen_prof
     IMPORTING
       return                = lt_return
     EXCEPTIONS
       open_auths                     = 1
       no_auth_for_gen                = 2
       no_auths                       = 3
-      error_when_generating_profile  = 4
-      OTHERS                         = 5.
+      too_many_auths                 = 4
+      error_when_generating_profile  = 5
+      no_auth_for_auth_maint         = 6
+      no_auth_for_role_change        = 7
+      no_auth_for_prof_creation      = 8
+      error_message                  = 9
+      OTHERS                         = 10.
   cv_subrc = sy-subrc.
+  IF lv_do_gen_prof = space AND cv_subrc = 1.
+    CLEAR cv_subrc.
+  ENDIF.
 
   IF cv_subrc = 0.
-    LOOP AT lt_return INTO DATA(ls_gen_ret) WHERE type CA 'EA'.
+    LOOP AT lt_return INTO DATA(ls_gen_ret) WHERE type CA 'EAX'.
       cv_subrc = 4.
       EXIT.
     ENDLOOP.
   ENDIF.
 
-  " Fallback: if SUPRN_DARK fails, try standard generation without wildcarding non-org fields
-  IF cv_subrc <> 0.
+  " Fallback only on non-auth technical failure (never bypass S_USER_VAL / S_USER_AGR / S_USER_PRO denials)
+  IF lv_do_gen_prof = 'X'
+     AND cv_subrc <> 0 AND cv_subrc <> 2 AND cv_subrc <> 6 AND cv_subrc <> 7 AND cv_subrc <> 8.
     CLEAR lt_return.
     CALL FUNCTION 'PRGN_AUTO_GENERATE_PROFILE_NEW'
       EXPORTING
@@ -4040,15 +4380,16 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
         no_dialog                   = 'X'
         rebuild_auth_data           = pv_rebuild
         org_levels_with_star        = lv_fill_org_star
-        fill_empty_fields_with_star = space
+        fill_empty_fields_with_star = lv_eff_star
         generate_profile            = 'X'
       TABLES
         return                      = lt_return
       EXCEPTIONS
+        error_message               = 2
         OTHERS                      = 1.
     cv_subrc = sy-subrc.
     IF cv_subrc = 0.
-      LOOP AT lt_return INTO ls_gen_ret WHERE type CA 'EA'.
+      LOOP AT lt_return INTO ls_gen_ret WHERE type CA 'EAX'.
         cv_subrc = 4.
         EXIT.
       ENDLOOP.
@@ -4057,6 +4398,26 @@ FORM generate_role_profile USING pv_role           TYPE agr_name
 
   IF cv_subrc = 0.
     COMMIT WORK AND WAIT.
+    IF lv_do_gen_prof = 'X'.
+      DATA: lv_chk_col TYPE char10,
+            lv_chk_msg TYPE char200,
+            lv_chk_act TYPE char01,
+            lv_chk_noa TYPE char01.
+      CLEAR: lv_chk_col, lv_chk_msg, lv_chk_act, lv_chk_noa.
+      CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+        EXPORTING
+          activity_group        = pv_role
+        IMPORTING
+          message_text          = lv_chk_msg
+          recommended_action    = lv_chk_act
+          led_color             = lv_chk_col
+          no_authorization_data = lv_chk_noa
+        EXCEPTIONS
+          OTHERS                = 1.
+      IF lv_chk_col <> 'GREEN' AND lv_chk_noa <> 'X'.
+        cv_subrc = 4.
+      ENDIF.
+    ENDIF.
   ELSE.
     ROLLBACK WORK.
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
@@ -4576,6 +4937,8 @@ FORM derive_specific_objects
     " maintained values exist; verify S_USER_VAL '*' before defaulting to '*'
     " -----------------------------------------------------------------
     DATA(lv_child_auth_abort) = abap_false.
+    DATA(lv_ch_crit_org)      = abap_false.
+    FIELD-SYMBOLS <ls_co_norm> TYPE pt1252.
     LOOP AT lt_lead_1252 INTO DATA(ls_l_org).
       DATA(lv_ch_has_any)   = abap_false.
       DATA(lv_ch_has_maint) = abap_false.
@@ -4590,41 +4953,49 @@ FORM derive_specific_objects
         ENDIF.
       ENDLOOP.
       IF lv_ch_has_any = abap_false.
-        DATA(lv_star_ok_sync) = abap_true.
-        PERFORM check_varbl_star_auth USING ls_l_org-varbl
-                                            pt_lead_1250
-                                            pt_lead_1251
-                                            lt_child_1250
-                                            lt_child_1251
-                                            lt_usorg
-                                      CHANGING lv_star_ok_sync.
-        IF lv_star_ok_sync = abap_false.
-          lv_child_auth_abort = abap_true.
-          EXIT.
+        IF p_star = abap_true.
+          PERFORM is_critical_org_var USING ls_l_org-varbl CHANGING lv_ch_crit_org.
+          IF lv_ch_crit_org = abap_true.
+            APPEND VALUE pt1252( varbl = ls_l_org-varbl low = space high = space ) TO lt_child_1252.
+          ELSE.
+            DATA(lv_star_ok_sync) = abap_true.
+            PERFORM check_varbl_star_auth USING ls_l_org-varbl
+                                          CHANGING lv_star_ok_sync.
+            IF lv_star_ok_sync = abap_false.
+              lv_child_auth_abort = abap_true.
+              EXIT.
+            ENDIF.
+            APPEND VALUE pt1252( varbl = ls_l_org-varbl low = '*' high = space ) TO lt_child_1252.
+          ENDIF.
+        ELSE.
+          APPEND VALUE pt1252( varbl = ls_l_org-varbl low = space high = space ) TO lt_child_1252.
         ENDIF.
-        APPEND VALUE pt1252( varbl = ls_l_org-varbl low = '*' high = space ) TO lt_child_1252.
         lv_child_org_changed = abap_true.
       ELSEIF lv_ch_has_maint = abap_true AND lv_ch_has_blank = abap_true.
         DELETE lt_child_1252 WHERE varbl = ls_l_org-varbl
                                AND ( low IS INITIAL OR low = '-1' OR low = '$' )
                                AND high IS INITIAL.
         lv_child_org_changed = abap_true.
-      ELSEIF lv_ch_has_maint = abap_false.
-        lv_star_ok_sync = abap_true.
-        PERFORM check_varbl_star_auth USING ls_l_org-varbl
-                                            pt_lead_1250
-                                            pt_lead_1251
-                                            lt_child_1250
-                                            lt_child_1251
-                                            lt_usorg
-                                      CHANGING lv_star_ok_sync.
-        IF lv_star_ok_sync = abap_false.
-          lv_child_auth_abort = abap_true.
-          EXIT.
+      ELSEIF lv_ch_has_maint = abap_false AND p_star = abap_true.
+        PERFORM is_critical_org_var USING ls_l_org-varbl CHANGING lv_ch_crit_org.
+        IF lv_ch_crit_org = abap_true.
+          LOOP AT lt_child_1252 ASSIGNING <ls_co_norm>
+            WHERE varbl = ls_l_org-varbl AND ( low = '-1' OR low = '$' ) AND high IS INITIAL.
+            <ls_co_norm>-low     = space.
+            lv_child_org_changed = abap_true.
+          ENDLOOP.
+        ELSE.
+          lv_star_ok_sync = abap_true.
+          PERFORM check_varbl_star_auth USING ls_l_org-varbl
+                                        CHANGING lv_star_ok_sync.
+          IF lv_star_ok_sync = abap_false.
+            lv_child_auth_abort = abap_true.
+            EXIT.
+          ENDIF.
+          DELETE lt_child_1252 WHERE varbl = ls_l_org-varbl.
+          APPEND VALUE pt1252( varbl = ls_l_org-varbl low = '*' high = space ) TO lt_child_1252.
+          lv_child_org_changed = abap_true.
         ENDIF.
-        DELETE lt_child_1252 WHERE varbl = ls_l_org-varbl.
-        APPEND VALUE pt1252( varbl = ls_l_org-varbl low = '*' high = space ) TO lt_child_1252.
-        lv_child_org_changed = abap_true.
       ENDIF.
     ENDLOOP.
 
@@ -4793,7 +5164,7 @@ FORM derive_specific_objects
               lv_high_to_use = space.
               lv_tgt_fld_mod = 'S'.
 
-              " Ensure Org Level exists in child AGR_1252 (D3 + AUD-C3: check S_USER_VAL '*' before '*')
+              " Ensure Org Level exists in child AGR_1252 (D3 + AUD-C3: check $ORGVALUE$ '*' excl. $RFC_*)
               DATA(lv_co2_any)   = abap_false.
               DATA(lv_co2_maint) = abap_false.
               DATA(lv_co2_blank) = abap_false.
@@ -4807,57 +5178,49 @@ FORM derive_specific_objects
                 ENDIF.
               ENDLOOP.
               IF lv_co2_any = abap_false.
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD lv_new_obj
-                  ID 'AUTH_FIELD' FIELD ls_lead_fv-field
-                  ID 'AUTH_VALUE' FIELD '*'.
-                IF sy-subrc <> 0.
-                  lv_child_auth_abort = abap_true.
-                  EXIT.
+                IF p_star = abap_true.
+                  PERFORM is_critical_org_var USING ls_uo-varbl CHANGING lv_ch_crit_org.
+                  IF lv_ch_crit_org = abap_true.
+                    APPEND VALUE pt1252( varbl = ls_uo-varbl low = space high = space ) TO lt_child_1252.
+                  ELSE.
+                    lv_star_ok_sync = abap_true.
+                    PERFORM check_varbl_star_auth USING ls_uo-varbl
+                                                  CHANGING lv_star_ok_sync.
+                    IF lv_star_ok_sync = abap_false.
+                      lv_child_auth_abort = abap_true.
+                      EXIT.
+                    ENDIF.
+                    APPEND VALUE pt1252( varbl = ls_uo-varbl low = '*' high = space ) TO lt_child_1252.
+                  ENDIF.
+                ELSE.
+                  APPEND VALUE pt1252( varbl = ls_uo-varbl low = space high = space ) TO lt_child_1252.
                 ENDIF.
-                lv_star_ok_sync = abap_true.
-                PERFORM check_varbl_star_auth USING ls_uo-varbl
-                                                    pt_lead_1250
-                                                    pt_lead_1251
-                                                    lt_child_1250
-                                                    lt_child_1251
-                                                    lt_usorg
-                                              CHANGING lv_star_ok_sync.
-                IF lv_star_ok_sync = abap_false.
-                  lv_child_auth_abort = abap_true.
-                  EXIT.
-                ENDIF.
-                APPEND VALUE pt1252( varbl = ls_uo-varbl low = '*' high = space ) TO lt_child_1252.
                 lv_child_org_changed = abap_true.
               ELSEIF lv_co2_maint = abap_true AND lv_co2_blank = abap_true.
                 DELETE lt_child_1252 WHERE varbl = ls_uo-varbl
                                        AND ( low IS INITIAL OR low = '-1' OR low = '$' )
                                        AND high IS INITIAL.
                 lv_child_org_changed = abap_true.
-              ELSEIF lv_co2_maint = abap_false.
-                AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-                  ID 'OBJECT'     FIELD lv_new_obj
-                  ID 'AUTH_FIELD' FIELD ls_lead_fv-field
-                  ID 'AUTH_VALUE' FIELD '*'.
-                IF sy-subrc <> 0.
-                  lv_child_auth_abort = abap_true.
-                  EXIT.
+              ELSEIF lv_co2_maint = abap_false AND p_star = abap_true.
+                PERFORM is_critical_org_var USING ls_uo-varbl CHANGING lv_ch_crit_org.
+                IF lv_ch_crit_org = abap_true.
+                  LOOP AT lt_child_1252 ASSIGNING <ls_co_norm>
+                    WHERE varbl = ls_uo-varbl AND ( low = '-1' OR low = '$' ) AND high IS INITIAL.
+                    <ls_co_norm>-low     = space.
+                    lv_child_org_changed = abap_true.
+                  ENDLOOP.
+                ELSE.
+                  lv_star_ok_sync = abap_true.
+                  PERFORM check_varbl_star_auth USING ls_uo-varbl
+                                                CHANGING lv_star_ok_sync.
+                  IF lv_star_ok_sync = abap_false.
+                    lv_child_auth_abort = abap_true.
+                    EXIT.
+                  ENDIF.
+                  DELETE lt_child_1252 WHERE varbl = ls_uo-varbl.
+                  APPEND VALUE pt1252( varbl = ls_uo-varbl low = '*' high = space ) TO lt_child_1252.
+                  lv_child_org_changed = abap_true.
                 ENDIF.
-                lv_star_ok_sync = abap_true.
-                PERFORM check_varbl_star_auth USING ls_uo-varbl
-                                                    pt_lead_1250
-                                                    pt_lead_1251
-                                                    lt_child_1250
-                                                    lt_child_1251
-                                                    lt_usorg
-                                              CHANGING lv_star_ok_sync.
-                IF lv_star_ok_sync = abap_false.
-                  lv_child_auth_abort = abap_true.
-                  EXIT.
-                ENDIF.
-                DELETE lt_child_1252 WHERE varbl = ls_uo-varbl.
-                APPEND VALUE pt1252( varbl = ls_uo-varbl low = '*' high = space ) TO lt_child_1252.
-                lv_child_org_changed = abap_true.
               ENDIF.
             ENDIF.
           ENDIF.
@@ -5102,18 +5465,33 @@ FORM derive_specific_objects
 
         IF lv_child_tcd_auth IS NOT INITIAL.
           LOOP AT lt_missing_tcds INTO lv_menu_tc.
-            APPEND VALUE pt1251(
-              object   = 'S_TCODE'
-              auth     = lv_child_tcd_auth
-              variant  = ' '
-              field    = 'TCD'
-              low      = lv_menu_tc
-              high     = space
-              modified = lv_child_tcd_mod
-              neu      = 'N'
-              deleted  = ' '
-            ) TO lt_child_1251.
-            lv_has_changes = abap_true.
+            DATA(lv_tcd_emp_reused) = abap_false.
+            LOOP AT lt_child_1251 ASSIGNING FIELD-SYMBOL(<ls_empty_ctcd>)
+              WHERE object = 'S_TCODE' AND auth = lv_child_tcd_auth
+                AND field = 'TCD' AND low = space AND high = space
+                AND deleted = space AND copied <> 'I'.
+              <ls_empty_ctcd>-low      = lv_menu_tc.
+              <ls_empty_ctcd>-high     = space.
+              <ls_empty_ctcd>-modified = lv_child_tcd_mod.
+              <ls_empty_ctcd>-neu      = 'N'.
+              lv_tcd_emp_reused = abap_true.
+              lv_has_changes    = abap_true.
+              EXIT.
+            ENDLOOP.
+            IF lv_tcd_emp_reused = abap_false.
+              APPEND VALUE pt1251(
+                object   = 'S_TCODE'
+                auth     = lv_child_tcd_auth
+                variant  = ' '
+                field    = 'TCD'
+                low      = lv_menu_tc
+                high     = space
+                modified = lv_child_tcd_mod
+                neu      = 'N'
+                deleted  = ' '
+              ) TO lt_child_1251.
+              lv_has_changes = abap_true.
+            ENDIF.
           ENDLOOP.
         ENDIF.
       ENDIF.
@@ -5195,7 +5573,7 @@ FORM derive_specific_objects
       EXPORTING
         activity_group = lv_child_role.
 
-    " 8. Regenerate profile for derived role (also restores rebindable 1251 $VARBL bindings)
+    " 8. Regenerate profile for derived role (or verify/repair LED status if unchanged)
     IF lv_has_changes = abap_true OR lv_child_org_changed = abap_true.
       CLEAR lv_gen_subrc.
       PERFORM generate_role_profile USING lv_child_role ' ' abap_true abap_false
@@ -5208,6 +5586,37 @@ FORM derive_specific_objects
         CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
         cv_gen_failed = abap_true.
       ENDIF.
+    ELSE.
+      DATA: lv_dc_col TYPE char10,
+            lv_dc_msg TYPE char200,
+            lv_dc_act TYPE char01,
+            lv_dc_noa TYPE char01,
+            lv_dc_reb TYPE char01.
+      CLEAR: lv_dc_col, lv_dc_msg, lv_dc_act, lv_dc_noa, lv_dc_reb.
+      CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+        EXPORTING
+          activity_group        = lv_child_role
+        IMPORTING
+          message_text          = lv_dc_msg
+          recommended_action    = lv_dc_act
+          led_color             = lv_dc_col
+          no_authorization_data = lv_dc_noa
+        EXCEPTIONS
+          OTHERS                = 1.
+      IF lv_dc_col <> 'GREEN' AND lv_dc_noa <> 'X'.
+        lv_dc_reb = COND char01( WHEN lv_dc_act = 'M' OR lv_dc_act = 'N' THEN 'M' ELSE ' ' ).
+        CLEAR lv_gen_subrc.
+        PERFORM generate_role_profile USING lv_child_role lv_dc_reb abap_true abap_false
+                                      CHANGING lv_gen_subrc.
+        IF lv_gen_subrc = 0.
+          COMMIT WORK AND WAIT.
+          cv_der_count = cv_der_count + 1.
+        ELSE.
+          ROLLBACK WORK.
+          CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+          cv_gen_failed = abap_true.
+        ENDIF.
+      ENDIF.
     ENDIF.
 
   ENDLOOP.
@@ -5216,71 +5625,20 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form check_varbl_star_auth
 *&---------------------------------------------------------------------*
-FORM check_varbl_star_auth USING    pv_varbl      TYPE usorg-varbl
-                                    pt_lead_1250  TYPE tt_pt1250
-                                    pt_lead_1251  TYPE tt_pt1251
-                                    pt_child_1250 TYPE tt_pt1250
-                                    pt_child_1251 TYPE tt_pt1251
-                                    pt_usorg      TYPE tt_usorg
-                           CHANGING cv_allowed    TYPE abap_bool.
-  DATA lv_checked TYPE abap_bool.
+FORM check_varbl_star_auth USING    pv_varbl   TYPE usorg-varbl
+                           CHANGING cv_allowed TYPE abap_bool.
+  DATA: lv_crit TYPE abap_bool,
+        lv_err  TYPE string.
 
-  cv_allowed = abap_true.
-
-  LOOP AT pt_usorg INTO DATA(ls_uo_a) WHERE varbl = pv_varbl.
-    LOOP AT pt_lead_1251 INTO DATA(ls_l51_a)
-      WHERE field = ls_uo_a-field AND deleted = space AND copied <> 'I'.
-      LOOP AT pt_lead_1250 TRANSPORTING NO FIELDS
-        WHERE object = ls_l51_a-object AND auth = ls_l51_a-auth
-          AND deleted = space AND copied <> 'I'.
-        lv_checked = abap_true.
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD ls_l51_a-object
-          ID 'AUTH_FIELD' FIELD ls_l51_a-field
-          ID 'AUTH_VALUE' FIELD '*'.
-        IF sy-subrc <> 0.
-          cv_allowed = abap_false.
-          RETURN.
-        ENDIF.
-        EXIT.
-      ENDLOOP.
-    ENDLOOP.
-
-    LOOP AT pt_child_1251 INTO DATA(ls_c51_a)
-      WHERE field = ls_uo_a-field AND deleted = space AND copied <> 'I'.
-      LOOP AT pt_child_1250 TRANSPORTING NO FIELDS
-        WHERE object = ls_c51_a-object AND auth = ls_c51_a-auth
-          AND deleted = space AND copied <> 'I'.
-        lv_checked = abap_true.
-        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-          ID 'OBJECT'     FIELD ls_c51_a-object
-          ID 'AUTH_FIELD' FIELD ls_c51_a-field
-          ID 'AUTH_VALUE' FIELD '*'.
-        IF sy-subrc <> 0.
-          cv_allowed = abap_false.
-          RETURN.
-        ENDIF.
-        EXIT.
-      ENDLOOP.
-    ENDLOOP.
-  ENDLOOP.
-
-  IF lv_checked = abap_false.
-    LOOP AT pt_usorg INTO ls_uo_a WHERE varbl = pv_varbl.
-      lv_checked = abap_true.
-      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-        ID 'OBJECT'     FIELD '*'
-        ID 'AUTH_FIELD' FIELD ls_uo_a-field
-        ID 'AUTH_VALUE' FIELD '*'.
-      IF sy-subrc <> 0.
-        cv_allowed = abap_false.
-        RETURN.
-      ENDIF.
-    ENDLOOP.
-    IF lv_checked = abap_false.
-      cv_allowed = abap_false.
-    ENDIF.
+  CLEAR: lv_crit, lv_err.
+  PERFORM is_critical_org_var USING pv_varbl CHANGING lv_crit.
+  IF lv_crit = abap_true.
+    cv_allowed = abap_false.
+    RETURN.
   ENDIF.
+
+  PERFORM check_s_user_val_org USING pv_varbl '*' space
+                               CHANGING cv_allowed lv_err.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
@@ -5293,8 +5651,9 @@ FORM recheck_auths_after_add USING pv_target_role TYPE agr_name
                                    pv_failed_txt  TYPE string
                                    pv_gen_failed  TYPE abap_bool
                                    pv_obj_count   TYPE i
-                                   pv_val_count   TYPE i.
-  DATA: lv_msg     TYPE string,
+                                   pv_val_count   TYPE i
+                                   pv_prof_ran    TYPE abap_bool.
+  DATA: lv_msg      TYPE string,
         lv_has_info TYPE abap_bool VALUE abap_false.
 
   PERFORM eval_auths_for_role USING gv_selected_role.
@@ -5329,13 +5688,141 @@ FORM recheck_auths_after_add USING pv_target_role TYPE agr_name
   ENDIF.
 
   IF lv_has_info = abap_false.
-    lv_msg = |{ lv_msg } No new changes (values may already exist in role). Profile regenerated.|.
+    IF pv_prof_ran = abap_true.
+      lv_msg = |{ lv_msg } No new changes (values may already exist in role). Profile regenerated.|.
+    ELSE.
+      lv_msg = |{ lv_msg } No changes needed (values already exist in role and profile is GREEN).|.
+    ENDIF.
+  ELSEIF pv_prof_ran = abap_true AND pv_gen_failed = abap_false.
+    lv_msg = |{ lv_msg } Profile regenerated.|.
   ENDIF.
 
   IF pv_gen_failed = abap_true.
     MESSAGE lv_msg TYPE 'S' DISPLAY LIKE 'W'.
   ELSE.
     MESSAGE lv_msg TYPE 'S'.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form is_critical_org_var
+*&---------------------------------------------------------------------*
+FORM is_critical_org_var USING    pv_varbl TYPE clike
+                         CHANGING cv_crit  TYPE abap_bool.
+  cv_crit = xsdbool( pv_varbl = '$RFC_SYSID'
+                  OR pv_varbl = '$RFC_CLIENT'
+                  OR pv_varbl = '$RFC_USER' ).
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_s_user_val_org
+*&---------------------------------------------------------------------*
+FORM check_s_user_val_org USING    pv_varbl TYPE clike
+                                   pv_low   TYPE clike
+                                   pv_high  TYPE clike
+                          CHANGING cv_ok    TYPE abap_bool
+                                   cv_err   TYPE string.
+  DATA: lv_varbl   TYPE usorg-varbl,
+        lv_org_fld TYPE xuvariable,
+        lv_lo      TYPE xuval,
+        lv_hi      TYPE xuval.
+
+  CLEAR cv_err.
+  cv_ok = abap_true.
+  lv_varbl = pv_varbl.
+
+  IF ( pv_low IS INITIAL OR pv_low = '-1' OR pv_low = '$' ) AND pv_high IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  lv_org_fld = COND xuvariable(
+    WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$'
+    THEN lv_varbl+1 ELSE lv_varbl ).
+
+  AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+    ID 'OBJECT'     FIELD '$ORGVALUE$'
+    ID 'AUTH_FIELD' FIELD lv_org_fld
+    ID 'AUTH_VALUE' DUMMY.
+  IF sy-subrc <> 0.
+    cv_ok  = abap_false.
+    cv_err = |No authorization (S_USER_VAL) for org { lv_varbl } ($ORGVALUE$/{ lv_org_fld }).|.
+    RETURN.
+  ENDIF.
+
+  lv_lo = COND xuval( WHEN pv_low = gc_blank_val OR pv_low = ''' ''' THEN space ELSE pv_low ).
+  lv_hi = COND xuval( WHEN pv_high = gc_blank_val OR pv_high = ''' ''' THEN space ELSE pv_high ).
+
+  IF pv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD '$ORGVALUE$'
+      ID 'AUTH_FIELD' FIELD lv_org_fld
+      ID 'AUTH_VALUE' FIELD '*'.
+    IF sy-subrc <> 0.
+      cv_ok  = abap_false.
+      cv_err = |No authorization (S_USER_VAL '*') for org interval { lv_varbl } ($ORGVALUE$/{ lv_org_fld } [{ pv_low }-{ pv_high }]).|.
+      RETURN.
+    ENDIF.
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD '$ORGVALUE$'
+      ID 'AUTH_FIELD' FIELD lv_org_fld
+      ID 'AUTH_VALUE' FIELD lv_lo.
+    IF sy-subrc <> 0.
+      cv_ok  = abap_false.
+      cv_err = |No authorization (S_USER_VAL) for org { lv_varbl } ($ORGVALUE$/{ lv_org_fld } = '{ pv_low }').|.
+      RETURN.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form check_s_user_val_nonorg
+*&---------------------------------------------------------------------*
+FORM check_s_user_val_nonorg USING    pv_object TYPE xuobject
+                                      pv_field  TYPE xufield
+                                      pv_low    TYPE clike
+                                      pv_high   TYPE clike
+                             CHANGING cv_ok     TYPE abap_bool
+                                      cv_err    TYPE string.
+  DATA: lv_lo TYPE xuval,
+        lv_hi TYPE xuval.
+
+  CLEAR cv_err.
+  cv_ok = abap_true.
+
+  AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+    ID 'OBJECT'     FIELD pv_object
+    ID 'AUTH_FIELD' FIELD pv_field
+    ID 'AUTH_VALUE' DUMMY.
+  IF sy-subrc <> 0.
+    cv_ok  = abap_false.
+    cv_err = |No authorization (S_USER_VAL) for { pv_object } / { pv_field }.|.
+    RETURN.
+  ENDIF.
+
+  lv_lo = COND xuval( WHEN pv_low = gc_blank_val OR pv_low = ''' ''' THEN space ELSE pv_low ).
+  lv_hi = COND xuval( WHEN pv_high = gc_blank_val OR pv_high = ''' ''' THEN space ELSE pv_high ).
+
+  IF pv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD pv_object
+      ID 'AUTH_FIELD' FIELD pv_field
+      ID 'AUTH_VALUE' FIELD '*'.
+    IF sy-subrc <> 0.
+      cv_ok  = abap_false.
+      cv_err = |No authorization (S_USER_VAL '*') for interval { pv_object } / { pv_field } [{ pv_low }-{ pv_high }].|.
+      RETURN.
+    ENDIF.
+  ELSE.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD pv_object
+      ID 'AUTH_FIELD' FIELD pv_field
+      ID 'AUTH_VALUE' FIELD lv_lo.
+    IF sy-subrc <> 0.
+      cv_ok  = abap_false.
+      cv_err = |No authorization (S_USER_VAL) for { pv_object } / { pv_field } = '{ COND string( WHEN lv_lo IS INITIAL THEN '''''' ELSE pv_low ) }'.|.
+      RETURN.
+    ENDIF.
   ENDIF.
 ENDFORM.
 

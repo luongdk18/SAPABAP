@@ -48,14 +48,18 @@ Testers can execute the cockpit via either of the following methods in SAP GUI:
 │ ┌─ 1. User Selection ────────────────────────────────────────────────┐ │
 │ │ User Name:                 [TEST_USER01     ]                      │ │
 │ └────────────────────────────────────────────────────────────────────┘ │
-│ ┌─ 2. Filter Options ────────────────────────────────────────────────┐ │
+│ ┌─ 2. Filter & Profile Options ────────────────────────────────────────┐ │
 │ │ [X] Active Single Roles Only                                       │ │
+│ │ [X] Fill Open Auths/Orgs with "*" (Green Profile)                  │ │
+│ │ [ ] Simulation Mode (Validate [Add to Role] Without Saving)        │ │
 │ └────────────────────────────────────────────────────────────────────┘ │
 └────────────────────────────────────────────────────────────────────────┘
 ```
 
-- **`User Name`**: Target SAP user account; defaults to the currently logged-on user. Test Leads can enter another tester's account to diagnose issues collaboratively.
-- **`Active Single Roles Only`**: Restricts analysis to valid Single Roles, automatically filtering out expired roles and Composite Roles to ensure precision.
+- **`User Name`**: Target SAP user account; enters the user ID whose SU53 buffer is analyzed collaboratively.
+- **`Active Single Roles Only`**: Restricts analysis to valid role assignments (`from_dat` / `to_dat`); Composite Roles are always excluded.
+- **`Fill Open Auths/Orgs with "*" (Green Profile)`**: Checked (`'X'`) by default. Automatically fills open DUMMY non-org fields and unmaintained Org Levels on Standalone/Derived Single Roles with `'*'` (after SAP standard `S_USER_VAL` `OBJECT = '$ORGVALUE$'` `'*'` checks, excluding critical `$RFC_*` variables) so roles compile to **100% GREEN** with zero open authorizations; Master Roles preserve `'-1'` Org Levels. Uncheck to populate unchecked DUMMY non-org fields on explicit SU53 objects with explicit blank (`''`) while leaving SU24/Org open fields blank (producing Yellow/Red warnings when open authorizations exist).
+- **`Simulation Mode (Validate [Add to Role] Without Saving)`**: Unchecked by default. When checked (`'X'`), clicking `[Add to Role]` runs all authority, `TSTC`, and `PRGN_CHECK_PROFILE_STATUS` checks in dry-run mode and reports the summary without locking or saving to SAP.
 
 ---
 
@@ -64,38 +68,39 @@ Testers can execute the cockpit via either of the following methods in SAP GUI:
 Upon executing (**F8**), the cockpit opens a dual-level operational workbench:
 
 ```
-┌────────────────────────────────────────────────────────────────────────────────────────────────────────┐
-│ 1. ASSIGNED SINGLE ROLES OF USER (CLICK RADIO ICON TO SELECT TARGET ROLE)                              │
-│ [➕ Add to Role]   [☑️ Select All]   [⬜ Deselect All]   [🔄 Refresh from SU53]                        │
-├─────────┬──────────────────────┬──────────────────────────┬────────────────────────────────┬───────────┤
-│ Target  │ Assigned Role        │ Leading Role (Hotspot)   │ Role Description               │ Valid To  │
-├─────────┼──────────────────────┼──────────────────────────┼────────────────────────────────┼───────────┤
-│ 🔘 (Sel)│ Z_FI_PERIOD_1000     │ Z_FI_PERIOD_CONTROL      │ GL Period Control - CC 1000    │ 31.12.9999│
-│ ⚪      │ Z_MM_PO_MAIN_1000    │ Z_MM_PO_MAIN             │ Purchasing Operations - CC 1000│ 31.12.9999│
-│ ⚪      │ CR_COMMON            │                          │ Common End User Baseline Role  │ 31.12.9999│
-└─────────┴──────────────────────┴──────────────────────────┴────────────────────────────────┴───────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ 1. ASSIGNED SINGLE ROLES OF USER (CLICK RADIO ICON OR ROW TO SELECT TARGET ROLE)                               │
+│ [➕ Add to Role]   [☑️ Select All]   [⬜ Deselect All]   [🔄 Refresh from SU53]                                │
+├─────────┬──────┬──────────────────┬──────────────────────┬────────────────────┬─────────┬──────────┬───────────┤
+│ Target  │Locked│ Assigned Role    │ Role Description     │ Leading Role       │Composite│Valid From│ Valid To  │
+├─────────┼──────┼──────────────────┼──────────────────────┼────────────────────┼─────────┼──────────┼───────────┤
+│ 🔘 (Sel)│ @06@ │ Z_FI_PERIOD_1000 │ GL Period - CC 1000  │ Z_FI_PERIOD_CONTROL│         │01.01.2026│ 31.12.9999│
+│ ⚪      │ @07@ │ Z_MM_PO_MAIN_1000│ Purchasing Ops 1000  │ Z_MM_PO_MAIN       │         │01.01.2026│ 31.12.9999│
+│ ⚪      │ @07@ │ Z_BC_COMMON      │ Common Baseline Role │                    │         │01.01.2026│ 31.12.9999│
+└─────────┴──────┴──────────────────┴──────────────────────┴────────────────────┴─────────┴──────────┴───────────┘
                                             ▼ (Real-time Cross Match)
-┌────────────────────────────────────────────────────────────────────────────────────────┐
-│ 2. FAILED AUTHORIZATION CHECKS (SELECT ITEMS VIA CHECKBOX TO ADD TO TARGET ROLE)       │
-├────┬───────────┬──────┬──────────┬──────────────────────┬──────────────────────────────┤
-│Sel │Status     │TCode │Object    │Object Description    │Checked Fields & Values       │
-├────┼───────────┼──────┼──────────┼──────────────────────┼──────────────────────────────┤
-│ ☑  │ @0A@ [ERR]│FB01  │F_BKPF_BUK│Accounting Document   │ACTVT = '01', BUKRS = '1000'  │
-│ ☑  │ @0A@ [ERR]│FS00  │S_TCODE   │Transaction Code Check│TCD = 'FS00'                  │
-│ ☐  │ @08@ [OK] │FB03  │F_BKPF_BUK│Accounting Document   │ACTVT = '03', BUKRS = '1000'  │
-└────┴───────────┴──────┴──────────┴──────────────────────┴──────────────────────────────┘
+┌────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐
+│ 2. FAILED AUTHORIZATION CHECKS (SELECT ITEMS VIA CHECKBOX TO ADD TO TARGET ROLE)                               │
+├────┬───────────┬──────┬──────────┬────────────┬──┬───────┬──────┬─────────────────────────────┬────────────────┤
+│Sel │Status     │TCode │Object    │Obj Desc    │RC│Field 1│Val 1 │Values in Selected Role      │Trace Timestamp │
+├────┼───────────┼──────┼──────────┼────────────┼──┼───────┼──────┼─────────────────────────────┼────────────────┤
+│ ☑  │ @0A@ [ERR]│FB01  │F_BKPF_BUK│Acct Doc    │ 4│ACTVT  │01    │ACTVT: 03 | BUKRS: 1000      │20260115 10:15  │
+│ ☑  │ @0A@ [ERR]│FS00  │S_TCODE   │TCode Check │ 4│TCD    │FS00  │TCD: FB03                    │20260115 10:15  │
+│ ☐  │ @08@ [OK] │FB03  │F_BKPF_BUK│Acct Doc    │ 4│ACTVT  │03    │ACTVT: 03 | BUKRS: 1000      │20260115 10:14  │
+└────┴───────────┴──────┴──────────┴────────────┴──┴───────┴──────┴─────────────────────────────┴────────────────┘
 ```
+*(Bottom grid also includes `Field 2`, `Value 2`, `Field 3`, and `Value 3` columns.)*
 
 ### 🎛️ Toolbar Actions & Navigation Controls
 
 | Action / Button | Shortcut / Icon | Functional Description |
 | :--- | :--- | :--- |
-| **`[Add to Role]`** | `➕` | Injects all checked authorizations and TCodes into the target Leading Role, selectively derives only the newly added objects down to child derived roles, and triggers background profile regeneration. |
+| **`[Add to Role]`** | `➕` | Injects all checked authorizations and TCodes into the target Leading Role, selectively derives only the newly added objects down to child derived roles, and triggers background profile regeneration (or validates in dry-run if Simulation Mode is checked). |
 | **`[Select All]`** | `☑️` | Selects all missing authorization items (`@0A@ [ERR]`). Items already satisfied (`@08@ [OK]`) are automatically bypassed. |
 | **`[Deselect All]`** | `⬜` | Clears all selected checkboxes in the bottom grid. |
-| **`[Refresh from SU53]`** | `🔄` (F8) | Re-reads system failure buffers when the tester performs additional transaction actions in another session. |
-| **Click Radio Button** | `Target` column | Switches the active assigned role. ZAT automatically identifies its Leading Role and re-evaluates failure coverage in the bottom grid. |
-| **Click Leading Role** | `Leading Role` column | Hotspot link that opens transaction `PFCG` directly for the Leading Role (Master Role). |
+| **`[Refresh from SU53]`** | `🔄` | Re-reads system failure buffers when the tester performs additional transaction actions in another session. |
+| **Click `Target` / `Locked` / Double-Click Row** | `Target` / `Locked` | Switches and locks the active assigned role (double-clicking any non-`Leading Role` column also switches the target role). ZAT identifies its Leading Role and re-evaluates failure coverage in the bottom grid. |
+| **Click / Double-Click Leading Role** | `Leading Role` column | Opens transaction `PFCG` directly for the Leading Role (Master Role), or the Assigned Role when blank. |
 
 ---
 
@@ -120,7 +125,7 @@ Follow this standardized 5-step procedure when blocked by an authorization failu
    - Click the **`[Add to Role]`** button on the Top Grid toolbar. The utility automatically executes in background:
      - **Leading Role Injection**: Adds the TCode to menu (nested under the **first folder** of the role menu, or home if no folder exists) or injects the missing object into the **Leading Role** (`Z_FI_PERIOD_CONTROL`).
      - **Selective Child Derivation**: Propagates **ONLY the newly added object(s) / TCodes** down to all child derived roles of that Leading Role.
-     - **Zero Unwanted Impact**: All existing authorizations, custom fields, and Organizational Levels (`AGR_1252`) in derived roles remain **100% untouched**!
+     - **Maintained Values Preserved**: All existing authorizations, decoupled custom overrides, and maintained Organizational Levels (`AGR_1252`) in derived roles remain untouched, while unmaintained org levels default to `'*'` when `p_star = 'X'`.
      - **Profile Compilation**: Automatically regenerates runtime authorization profiles for both the Leading Role and all its child derived roles.
    - The status bar displays a green confirmation message:  
      `Leading Role Z_FI_PERIOD_CONTROL updated & derived to X child role(s): 1 object(s) / 2 value(s) added.`
@@ -136,7 +141,9 @@ Follow this standardized 5-step procedure when blocked by an authorization failu
 | :--- | :--- | :--- | :--- |
 | **`@08@ [OK]`** | 🟢 Green | The authorization object and checked values **already exist** in the selected role. Selection checkbox is disabled. | No action required. The failure is already satisfied by this role or granted previously. |
 | **`@0A@ [ERR]`** | 🔴 Red | The authorization object or field values are **missing** in the selected role. This is the direct cause of the block. | Tick the checkbox and click **`[Add to Role]`** to resolve the failure immediately. |
-| **`@09@ [WARN]`** | 🟡 Yellow | Partial match; or the SU53 buffer contains no failed authorization checks within the last 3 hours. | Re-perform the failing transaction step in your business window, then click **`[Refresh from SU53]`**. |
+| **`@09@ [WARN]`** | 🟡 Yellow | Empty SU53 buffer (`INFO` row: no failed checks found in the past 3 hours). | Re-perform the failing transaction step in your business window, then click **`[Refresh from SU53]`**. |
+
+---
 
 ### 🔍 Advanced Operational Features
 
@@ -151,7 +158,7 @@ Follow this standardized 5-step procedure when blocked by an authorization failu
 > **Answer:** The target role is currently opened in Change Mode in transaction `PFCG` by another administrator or your own user. Exit edit mode in `PFCG` (enter `/n`), return to `ZAT`, and re-click `[Add to Role]`.
 
 > **Q2: Why is the newly added transaction not visible in the SAP Easy Access tree?**  
-> **Answer:** ZAT successfully injects the TCode into the role menu and generates the technical `S_TCODE` authorization. To refresh the visual SAP Easy Access tree on the initial screen, simply type `/n` or start the transaction directly from the Command Field.
+> **Answer:** ZAT successfully injects the TCode into the Leading Role menu and propagates `S_TCODE` authorization. To refresh the visual SAP Easy Access tree on the initial screen, simply type `/n` or start the transaction directly from the Command Field.
 
 > **Q3: Are the injected authorizations permanent?**  
-> **Answer:** Yes. Authorizations are written directly into standard SAP tables (`AGR_1250`, `AGR_1251`, `AGR_1252`) and compiled into the generated profile. They persist permanently until the role is deliberately modified in a subsequent release cycle.
+> **Answer:** Yes. Authorizations are persisted via standard SAP PFCG Function Modules (`PRGN_1250_SAVE_AUTH_DATA`, `PRGN_1251_SAVE_FIELD_VALUES`, `PRGN_1252_SAVE_ORG_LEVELS`, `PRGN_UPDATE_DATABASE`) into standard SAP tables (`AGR_1250`, `AGR_1251`, `AGR_1252`) and compiled into the generated profile. They persist permanently until modified in a subsequent release cycle.
