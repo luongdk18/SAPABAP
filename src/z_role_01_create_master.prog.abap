@@ -3024,8 +3024,8 @@ FORM restore_1251_org_bindings USING    iv_agr_name    TYPE agr_name
         object = ls_hdr_act-object auth = ls_hdr_act-auth ) INTO TABLE lt_act_hdr.
     ENDLOOP.
 
-    " Pre-scan: identify any (object, auth, field) having a decoupled concrete 'G'/'M'/'U' value
-    " (never confuse '$TMP' with $VARBL; never mix concrete rows with $VARBL on the same field!)
+    " Pre-scan: identify any (object, auth, field) having a concrete 'S'/'G'/'M'/'U' value
+    " (preserves concrete SU24 proposals & decoupled overrides; never confuse '$TMP' with $VARBL!)
     LOOP AT lt_pt1251 INTO DATA(ls_pre).
       IF ls_pre-deleted <> space OR ls_pre-copied = 'I'.
         CONTINUE.
@@ -3037,7 +3037,8 @@ FORM restore_1251_org_bindings USING    iv_agr_name    TYPE agr_name
       IF sy-subrc <> 0.
         CONTINUE.
       ENDIF.
-      IF ( ls_pre-modified = 'G' OR ls_pre-modified = 'M' OR ls_pre-modified = 'U' )
+      IF ( ls_pre-modified = 'S' OR ls_pre-modified = 'G'
+           OR ls_pre-modified = 'M' OR ls_pre-modified = 'U' )
          AND ( ( ls_pre-low IS NOT INITIAL AND ls_pre-low <> '-1'
                  AND ls_pre-low <> '$' AND ls_pre-low <> ls_uo_pre-varbl )
                OR ls_pre-high IS NOT INITIAL ).

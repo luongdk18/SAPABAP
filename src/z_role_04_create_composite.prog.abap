@@ -475,8 +475,10 @@ FORM aggregate_input_data.
       <ls_comp>-role_desc = lv_c_desc.
     ENDIF.
 
-    IF lv_s_raw = 'N/A' OR lv_s_raw = 'NA' OR lv_s_raw = '-' OR lv_s_raw = 'NONE' OR lv_s_raw IS INITIAL.
+    IF lv_s_raw = 'N/A' OR lv_s_raw = 'NA' OR lv_s_raw = '-' OR lv_s_raw = 'NONE'.
       <ls_comp>-has_na = abap_true.
+    ELSEIF lv_s_raw IS INITIAL.
+      " Blank Col 3 cell must NOT set has_na (prevents accidental wipe under Two-Way Sync)
     ELSEIF strlen( lv_s_raw ) <= 30.
       lv_s_role = lv_s_raw.
       READ TABLE <ls_comp>-single_roles WITH KEY table_line = lv_s_role
@@ -687,9 +689,13 @@ FORM process_composite_roles.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group = ls_comp-role_name
+          chk_setting    = space
           no_dialog      = 'X'
         EXCEPTIONS
-          OTHERS         = 1.
+          foreign_lock            = 1
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -1207,9 +1213,13 @@ FORM process_composite_roles.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group = ls_comp-role_name
+          chk_setting    = space
           no_dialog      = 'X'
         EXCEPTIONS
-          OTHERS         = 1.
+          foreign_lock            = 1
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc = 0.
         lv_post_enq = abap_true.
         IF p_sync = abap_true AND lt_missing_sgl IS INITIAL AND lt_colls_sgl IS INITIAL.
@@ -1260,9 +1270,13 @@ FORM process_composite_roles.
             CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
               EXPORTING
                 activity_group = ls_comp-role_name
+                chk_setting    = space
                 no_dialog      = 'X'
               EXCEPTIONS
-                OTHERS         = 1.
+                foreign_lock            = 1
+                system_error            = 2
+                transport_check_problem = 3
+                OTHERS                  = 4.
             IF sy-subrc = 0.
               lv_post_enq = abap_true.
             ENDIF.

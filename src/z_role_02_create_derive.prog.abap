@@ -1190,19 +1190,16 @@ ENDFORM.
 FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
                               CHANGING ev_gen_subrc TYPE sy-subrc
                                        ev_gen_err   TYPE string.
-  DATA: lt_bapiret       TYPE STANDARD TABLE OF bapiret2,
-        lv_fill_org_star TYPE abap_bool.
+  DATA: lt_bapiret TYPE STANDARD TABLE OF bapiret2.
 
   CLEAR: ev_gen_subrc, ev_gen_err, lt_bapiret.
-  " When p_adjust = 'X', restore_and_sync_org_levels already filled permitted orgs explicitly
-  " while exempting $RFC_SYSID/$RFC_CLIENT/$RFC_USER; do not override that guard here.
-  lv_fill_org_star = COND #( WHEN p_adjust = abap_false AND p_star = abap_true AND p_orgdef = abap_false
-                             THEN abap_true ELSE abap_false ).
-
+  " Always pass fill_orgs_with_star = space: when p_adjust = 'X', restore_and_sync_org_levels
+  " already fills permitted orgs explicitly (exempting $RFC_SYSID/$RFC_CLIENT/$RFC_USER with
+  " S_USER_VAL checks); when p_adjust = ' ', never let dark gen bypass the $RFC_* guard.
   CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
     EXPORTING
       activity_group        = iv_role
-      fill_orgs_with_star   = lv_fill_org_star
+      fill_orgs_with_star   = space
       fill_fields_with_star = p_star
       no_dialog             = 'X'
       rebuild_auth_data     = space
@@ -1599,7 +1596,8 @@ FORM fix_derived_1251_org_bindings USING    iv_role        TYPE agr_name
     RETURN.
   ENDIF.
 
-  " Pre-scan: identify any (object, auth, field) having a decoupled concrete 'G'/'M'/'U' override
+  " Pre-scan: identify any (object, auth, field) having a concrete 'S'/'G'/'M'/'U' value
+  " (preserves concrete SU24 proposals & decoupled overrides)
   LOOP AT lt_pt1251 INTO DATA(ls_pre).
     IF ls_pre-deleted <> space OR ls_pre-copied = 'I'.
       CONTINUE.
@@ -1611,7 +1609,8 @@ FORM fix_derived_1251_org_bindings USING    iv_role        TYPE agr_name
     IF sy-subrc <> 0.
       CONTINUE.
     ENDIF.
-    IF ( ls_pre-modified = 'G' OR ls_pre-modified = 'M' OR ls_pre-modified = 'U' )
+    IF ( ls_pre-modified = 'S' OR ls_pre-modified = 'G'
+         OR ls_pre-modified = 'M' OR ls_pre-modified = 'U' )
        AND ( ( ls_pre-low IS NOT INITIAL AND ls_pre-low <> '-1'
                AND ls_pre-low <> '$' AND ls_pre-low <> ls_uo_pre-varbl )
              OR ls_pre-high IS NOT INITIAL ).
