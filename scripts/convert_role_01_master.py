@@ -107,32 +107,75 @@ def convert_role_01_master(input_path, output_dir=None):
             max_tcode_count = tcode_candidates
             best_tcode_col = c
 
-    # --- 2. Dynamically Detect Master Role Columns ---
+    # --- 2. Dynamically Detect Header Rows (handles 2-row or 3-row layouts with group banners) ---
+    header_labels = {
+        'role name', 'role', 'tcode', 'transaction', 't-code',
+        'tcode / role', 'tcode/role', 'transaction code', 'description',
+        'role description', 'master role', 'leading role',
+    }
+    data_start_row = 3
+    for r in range(2, min(ws.max_row + 1, 15)):
+        tc_val = ws.cell(r, best_tcode_col).value
+        tc_str = str(tc_val or '').strip()
+        if not tc_str or tc_str.lower() in header_labels:
+            continue
+        # Data rows have ONLY indicator flags (or blanks) in all non-TCode columns
+        all_other_ind = True
+        for c in range(1, ws.max_column + 1):
+            if c == best_tcode_col:
+                continue
+            if not is_indicator(ws.cell(r, c).value):
+                all_other_ind = False
+                break
+        if all_other_ind:
+            data_start_row = r
+            break
+
+    # Walk upwards from data_start_row - 1 to find the Role Name row and Role Description row
+    non_empty_hdr_rows = []
+    for r in range(data_start_row - 1, 0, -1):
+        has_role_hdr = any(
+            ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip()
+            for c in range(1, ws.max_column + 1)
+            if c != best_tcode_col
+        )
+        if has_role_hdr:
+            non_empty_hdr_rows.append(r)
+
+    role_name_row = non_empty_hdr_rows[0] if len(non_empty_hdr_rows) >= 1 else 2
+    role_desc_row = non_empty_hdr_rows[1] if len(non_empty_hdr_rows) >= 2 else (role_name_row - 1 if role_name_row > 1 else None)
+
+    # --- 3. Dynamically Detect Master Role Columns ---
     role_cols = []
     for c in range(1, ws.max_column + 1):
         if c == best_tcode_col:
             continue
-        rname = ws.cell(2, c).value
+        rname = ws.cell(role_name_row, c).value
         if rname is not None and str(rname).strip():
             name_str = str(rname).strip()
             # Ignore label headers in template files
-            if name_str.lower() in ('role name', 'role', 'tcode', 'transaction', 't-code'):
+            if name_str.lower() in header_labels:
                 continue
-            rdesc = ws.cell(1, c).value
-            role_desc = str(rdesc) if rdesc is not None else ''
+            rdesc = ws.cell(role_desc_row, c).value if role_desc_row else None
+            role_desc = str(rdesc).strip() if rdesc is not None else ''
             role_cols.append((c, name_str, role_desc))
 
-    print(f"[INFO] TCode column detected: Col {best_tcode_col} ({max_tcode_count} TCodes). Master roles: {len(role_cols)} columns.")
+    actual_tcode_count = sum(
+        1 for r in range(data_start_row, ws.max_row + 1)
+        if ws.cell(r, best_tcode_col).value is not None and not is_indicator(ws.cell(r, best_tcode_col).value)
+    )
+    print(f"[INFO] Layout detected: Desc=Row {role_desc_row}, RoleName=Row {role_name_row}, Data=Row {data_start_row}+.")
+    print(f"[INFO] TCode column detected: Col {best_tcode_col} ({actual_tcode_count} TCodes). Master roles: {len(role_cols)} columns.")
 
     roles_flat = []
     roles_with_tcodes = 0
     roles_without_tcodes = 0
     no_flag_role_names = []
 
-    # --- 3. Matrix Scanning & Flag Filtering ('Y', 'y', 'X', 'x') ---
+    # --- 4. Matrix Scanning & Flag Filtering ('Y', 'y', 'X', 'x') ---
     for col, role_name, role_desc in role_cols:
         found_flag = False
-        for row in range(3, ws.max_row + 1):
+        for row in range(data_start_row, ws.max_row + 1):
             tcode = str(ws.cell(row, best_tcode_col).value or '').strip()
             val = str(ws.cell(row, col).value or '').strip().upper()
 

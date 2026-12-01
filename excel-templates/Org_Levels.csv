@@ -1,9 +1,9 @@
 Org Level Description,Org Level Variable,Field Name
+Business Partner for Provider of Information,$/ECRS/POIB,/ECRS/POIB
 Activity Area,$/SCWM/AREA,/SCWM/AREA
 Authorized Drawer,$/SCWM/ENTL,/SCWM/ENTL
-Business Partner for Provider of Information,$/ECRS/POIB,/ECRS/POIB
-Storage Type (EWM),$/SCWM/LGTY,/SCWM/LGTY
 Warehouse Number / Warehouse Complex (EWM),$/SCWM/LGNU,/SCWM/LGNU
+Storage Type (EWM),$/SCWM/LGTY,/SCWM/LGTY
 Work Center,$ARBPL,ARBPL
 Bank Area,$BKKRS,BKKRS
 Company Code,$BUKRS,BUKRS
@@ -19,13 +19,15 @@ Purchasing Group,$EKGRP,EKGRP
 Purchasing Organization,$EKORG,EKORG
 Purchasing Organization,$EKORG,PUR_ORG
 Operating Concern,$ERKRS,CEERKRS
-Functional Area,$FKBER,FKBER
 FM Area,$FIKRS,FM_FIKRS
+Functional Area,$FKBER,FKBER
+Authorization Group of Funds Center,$FM_AUTHGRC,FM_AUTHGRC
 Business Area,$GSBER,GSBER
 Maintenance Planning Plant,$IWERK,IWERK
 Credit Control Area,$KKBER,KKBER
 Account Type,$KOART,KOART
 Controlling Area,$KOKRS,KOKRS
+Cost Center,$KOSTL,KOSTL
 Warehouse Number / Warehouse Complex,$LGNUM,LGNUM
 Storage Type,$LGTYP,LGTYP
 Location (TRM),$LTRM_LOCAT,LTRM_LOCAT
@@ -41,11 +43,11 @@ Sales Organization,$VKORG,SLS_ORG
 Sales Organization,$VKORG,VKORG
 Shipping Point,$VSTEL,VSTEL
 Distribution Channel,$VTWEG,VTWEG
-Asset Plant,$WERKS,RAS_PLANT
-Location Plant,$WERKS,LOCPLANT
 Plant,$WERKS,CSWRK
-Plant,$WERKS,WERKS
+Location Plant,$WERKS,LOCPLANT
 Plant ID,$WERKS,PLANT_ID
+Asset Plant,$WERKS,RAS_PLANT
+Plant,$WERKS,WERKS
 Enterprise Organization (TM),$XCORG,TM_XCORG
 Planning and Execution Group (TM),$XEGRP,TM_XEGRP
 Planning and Execution Organization (TM),$XEORG,TM_XEORG

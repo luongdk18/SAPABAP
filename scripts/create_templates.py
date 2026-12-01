@@ -164,7 +164,7 @@ def create_consolidated_role_template():
     headers_s2 = [
         None, None, None,
         "ACTVT, PS_ACTVT",
-        "Operating concern\n($CEERKRS)",
+        "Operating concern\n($ERKRS)",
         "Controlling area\n($KOKRS)",
         "Company Code ($BUKRS)",
         "Plant / Valuation Area",
@@ -719,13 +719,14 @@ def create_delta_test_scenarios():
             # - Two-Way Sync (rb_sync): replaces BUKRS with 3000 only; unlisted $KOKRS/$WERKS -> '*' (if p_astnon='X')
             ["Z_FI_JOURNAL_POST_1000", "$BUKRS", "3000", ""],
             ["Z_FI_JOURNAL_POST_1000", "$PRCTR", "30000100", ""],
-            # Test new CC 3000 derived role with range + space literal
-            ["Z_FI_PERIOD_CONTROL_3000", "$CEERKRS", "1000", ""],
+            # Test new CC 3000 derived role with range + space literal + ALPHA padding ($KOSTL / $PRCTR)
+            ["Z_FI_PERIOD_CONTROL_3000", "$ERKRS", "1000", ""],
             ["Z_FI_PERIOD_CONTROL_3000", "$KOKRS", "1000", ""],
             ["Z_FI_PERIOD_CONTROL_3000", "$BUKRS", "3000", ""],
             ["Z_FI_PERIOD_CONTROL_3000", "$WERKS", "3000", ""],
             ["Z_FI_PERIOD_CONTROL_3000", "$PRCTR", "30000100", "30009999"],
             ["Z_FI_PERIOD_CONTROL_3000", "$PRCTR", "' '", ""],
+            ["Z_CO_COST_CENTER_1000", "$KOSTL", "10002000", "10002999"],
             # Test MM Plant 3000 with multiple purchasing groups
             ["Z_MM_PO_3000", "$BUKRS", "3000", ""],
             ["Z_MM_PO_3000", "$WERKS", "3000", ""],
@@ -742,17 +743,18 @@ def create_delta_test_scenarios():
         os.path.join(SCENARIOS_DIR, "Delta_Role_03b_Auth_Objects_converted.csv"),
         ["Role", "object-field", "value-low", "value-high"],
         [
-            # Valid object-field updates with ALPHA padding (KOSTL) and NUMC 8 padding (PS_VERNR)
-            ["Z_CO_COST_CENTER_1000", "K_CSKS-KOSTL", "10002000", "10002999"],
+            # Valid non-org object-field updates with NUMC 8 padding (PS_VERNR)
+            ["Z_CO_COST_CENTER_1000", "K_ORDER-AUFART", "0100", ""],
             ["Z_MM_INVENTORY_1000", "M_MSEG_LGO-LGORT", "0004", ""],
             ["Z_PS_PROJECT_1000", "C_PROJ_VNR-PS_VERNR", "90", ""],
             ["Z_PS_PROJECT_1000", "C_PRPS_VNR-PS_VERNR", "90", ""],
-            # Guard test 1: Org Level field (BUKRS) must be skipped/blocked in 03b (belongs to 03a)
+            # Guard test 1: Org Level fields (BUKRS / KOSTL) must be skipped/blocked in 03b (belong to 03a)
             ["Z_FI_JOURNAL_POST_1000", "F_BKPF_BUK-BUKRS", "9999", ""],
+            ["Z_CO_COST_CENTER_1000", "K_CSKS-KOSTL", "10002000", "10002999"],
             # Guard test 2: Unassigned object on role (zero foreign object injection)
             ["Z_FI_PERIOD_CONTROL_1000", "M_BEST_WRK-ACTVT", "03", ""],
             # Guard test 3: Nonexistent role
-            ["Z_NONEXISTENT_OBJ_ROLE", "K_CSKS-KOSTL", "1000*", ""],
+            ["Z_NONEXISTENT_OBJ_ROLE", "K_ORDER-AUFART", "0100", ""],
         ],
     )
 
@@ -858,8 +860,8 @@ Run in strict order (first with **Simulation `p_test = 'X'`**, then Live `p_test
 | :---: | :--- | :--- | :--- |
 | 1 | `Z_ROLE_01_CREATE_MASTER` | `Template_Role_01_Master_converted.csv` | 14 Master Roles across FI, FI-AA, CO, MM, SD, PS + 1 empty-menu role (`Z_FI_GL_REPORTS_EMPTY`) |
 | 2 | `Z_ROLE_02_CREATE_DERIVE` | `Template_Role_02_Derived_converted.csv` | 27 Derived Roles across CC/Plant `1000`/`2000`, multi-CC `1000;2000;3000`, Sales Orgs, Purchasing Orgs |
-| 3a | `Z_ROLE_03A_UPDATE_ORG` | `Template_Role_03a_Org_Levels_converted.csv` | Mode 1 (`rb_m_csv`) + `rb_sync` + `p_astnon='X'`: `$CEERKRS`, `$KOKRS`, `$BUKRS`, `$WERKS`, `$EKORG`, `$EKGRP`, `$VKORG`, `$VTWEG`, `$SPART`, `$PRCTR` (ranges, `' '`, ALPHA padding) + D3 `'*'` for unlisted Org Levels |
-| 3b | `Z_ROLE_03B_UPDATE_OBJECT` | `Template_Role_03b_Auth_Objects_converted.csv` | Non-org fields (`KOSTL`, `LGORT`, `FRGGR`, `FRGCO`, `AUFART`, `ANLKL`, `SEGMENT`, `BUPLA`, `UKM_SGMNT`, `KLVAR`, `PS_VERNR` NUMC 8) |
+| 3a | `Z_ROLE_03A_UPDATE_ORG` | `Template_Role_03a_Org_Levels_converted.csv` | Mode 1 (`rb_m_csv`) + `rb_sync` + `p_astnon='X'`: `$ERKRS`, `$KOKRS`, `$BUKRS`, `$WERKS`, `$EKORG`, `$EKGRP`, `$VKORG`, `$VTWEG`, `$SPART`, `$PRCTR`, `$KOSTL` (ranges, `' '`, ALPHA padding) + D3 `'*'` for unlisted Org Levels |
+| 3b | `Z_ROLE_03B_UPDATE_OBJECT` | `Template_Role_03b_Auth_Objects_converted.csv` | Non-org fields (`LGORT`, `FRGGR`, `FRGCO`, `AUFART`, `ANLKL`, `SEGMENT`, `BUPLA`, `UKM_SGMNT`, `KLVAR`, `PS_VERNR` NUMC 8) |
 | 3c | `Z_ROLE_03C_UPDATE_ACTIVITY` | `Template_Role_03c_Activity_converted.csv` | `ACTVT` & `PS_ACTVT` values (`*`, `03, F4`, `01, 02, 03, 77`) |
 | 4 | `Z_ROLE_04_CREATE_COMPOSITE` | `Template_Role_04_Composite_converted.csv` | 10 Composite Roles aligned 100% with Step 2 Derived Roles + 1 Empty Composite Role (`Z_COMP_EMPTY_TEST`) |
 | 5 | `Z_USER_01_CREATE` | `Template_User_01_Create_converted.csv` + `Template_User_Create_Parameter_converted.csv` | 16 users (EN + Vietnamese UTF-8 names `Nguyễn Văn A`, `Trần Thị B`, `Lê Văn C`, explicit & auto passwords, invalid email `emilyd`, anti-spam note) + all 10 SU01 Parameter slots |
@@ -875,7 +877,7 @@ Run in strict order (first with **Simulation `p_test = 'X'`**, then Live `p_test
 | 2 | `Z_ROLE_02_CREATE_DERIVE` | `Delta_Role_02_Derived_converted.csv` | Creates CC `3000` derived roles; preserves existing description on `Z_FI_JOURNAL_POST_1000`; rejects missing parent, composite collision, and >30-char name |
 | 3a-1 | `Z_ROLE_03A_UPDATE_ORG` (`rb_m_csv`) | `Delta_Role_03a_Org_Levels_converted.csv` | **Run with `rb_app` (Append Only)** first: `Z_FI_JOURNAL_POST_1000` keeps `1000` AND adds `3000` + `0030000100`; then simulate with `rb_sync` (Two-Way Sync): unlisted `$KOKRS`/`$WERKS` default to `'*'` (`p_astnon='X'`); errors on `Z_NONEXISTENT_ORG_ROLE` |
 | 3a-2 | `Z_ROLE_03A_UPDATE_ORG` (`rb_m_fix`) | `s_role = Z_FI_*` (or CSV) | **Merged Repair `$VARBL` Mode**: Scans `AGR_1251`/`AGR_1250`, heals broken `$VARBL` bindings and parent Master Roles (`p_parhea='X'`), preserves existing valid `AGR_1252` values |
-| 3b | `Z_ROLE_03B_UPDATE_OBJECT` | `Delta_Role_03b_Auth_Objects_converted.csv` | Updates `KOSTL`, `LGORT`, `PS_VERNR` (`90` -> `00000090`); skips/blocks `F_BKPF_BUK-BUKRS` (Org Level); skips unassigned object `M_BEST_WRK` |
+| 3b | `Z_ROLE_03B_UPDATE_OBJECT` | `Delta_Role_03b_Auth_Objects_converted.csv` | Updates `AUFART`, `LGORT`, `PS_VERNR` (`90` -> `00000090`); skips/blocks `F_BKPF_BUK-BUKRS` and `K_CSKS-KOSTL` (Org Levels); skips unassigned object `M_BEST_WRK` |
 | 3c | `Z_ROLE_03C_UPDATE_ACTIVITY` | `Delta_Role_03c_Activity_converted.csv` | Updates `ACTVT` & `PS_ACTVT` in Append vs Sync; blocks `BUKRS` (USORG guard) |
 | 4 | `Z_ROLE_04_CREATE_COMPOSITE` | `Delta_Role_04_Composite_converted.csv` | Tests Sync vs Append on `Z_FI_COMP_CFO_1000`; preserves blank desc on `Z_MM_COMP_PURCHASER_1000`; reports missing single role vs nested composite (`Z_FI_COMP_ACCOUNTANT_1000`) separately; blocks >30-char name |
 | 5 | `Z_USER_01_CREATE` | `Delta_User_01_Create_converted.csv` | Run with `p_upd='X'`, `p_sync='X'`, `p_pwd='X'`: verifies RFC 4180 quoted comma `"Finance, Tax & Treasury"`, **zero password bleed** from `JOHND` to `JANES`, **`[WARN]` without wiping `ALEXJ` email**, creates UTF-8 `USER_VN04`, rejects >12-char `OVERSIZED_USER_12345` & blank name `NO_NAME_USR` |
