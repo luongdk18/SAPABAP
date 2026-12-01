@@ -58,108 +58,22 @@ import openpyxl
 if hasattr(sys.stdout, 'reconfigure'):
     sys.stdout.reconfigure(encoding='utf-8', errors='replace')
 
-# Standard SAP Org Variable Synonyms & Common Business Terms (aligned with SAP USORG / Org_Levels.csv)
-COMMON_ORG_SYNONYMS = {
-    'company code': '$BUKRS',
-    'company': '$RCOMP',
-    'controlling area': '$KOKRS',
-    'co area': '$KOKRS',
-    'cost center': '$KOSTL',
-    'cost centers': '$KOSTL',
-    'operating concern': '$ERKRS',
-    'plant': '$WERKS',
-    'plant / valuation area': '$WERKS',
-    'valuation area': '$BWKEY',
-    'profit center': '$PRCTR',
-    'profit centers': '$PRCTR',
-    'purchasing org': '$EKORG',
-    'purchasing organization': '$EKORG',
-    'purchasing group': '$EKGRP',
-    'sales org': '$VKORG',
-    'sales organization': '$VKORG',
-    'distribution channel': '$VTWEG',
-    'shipping point': '$VSTEL',
-    'division': '$SPART',
-    'business area': '$GSBER',
-    'functional area': '$FKBER',
-    'fm area': '$FIKRS',
-    'funds management area': '$FIKRS',
-    'authorization group of funds center': '$FM_AUTHGRC',
-    'funds center authorization group': '$FM_AUTHGRC',
-    'credit control area': '$KKBER',
-    'account type': '$KOART',
-    'bank area': '$BKKRS',
-    'consolidation unit': '$BUNIT',
-    'consolidation group': '$CONGR',
-    'maintenance plant': '$SWERK',
-    'maintenance planning plant': '$IWERK',
-    'plan version': '$PLVAR',
-    'transportation planning point': '$TPLST',
-    'storage type': '$LGTYP',
-    'warehouse number': '$LGNUM',
-    'warehouse number / warehouse complex': '$LGNUM',
-    'sales office': '$VKBUR',
-    'sales group': '$VKGRP',
-    'work center': '$ARBPL',
-}
-
-# Common Business Field to SAP Authorization Object-Field Mapping (Non-Org Fields Only)
-COMMON_OBJECT_FIELDS = {
-    'segment': [
-        'F_FAGL_SEG-SEGMENT', 'F_FUD_DOCV-SEGMENT', 'F_ICA_U5-SEGMENT',
-        'F_ICA_U9-SEGMENT', 'F_ICA_U11-SEGMENT', 'E_CS_RPT-SEGMENT', 'FI_CS_RPT-SEGMENT'
-    ],
-    'business place': [
-        'F_BUK_BUPL-BUPLA', 'F_BR_BUPLA-BUPLA', 'J_1IEWTCER-BUPLA', 'J_1IEWTCHL-BUPLA',
-        'J_1IEWTMIS-BUPLA', 'J_1IEWT_AR-BUPLA', 'J_1IIRN-BUPLA', 'NFE_MBUPLA-BUPLA',
-        'NFE_UPLOAD-BUPLA', 'M_ASSETFIN-BUPLA', 'M_CIAP_RET-BUPLA', 'M_CIAP_WRI-BUPLA',
-        'M_CR_FACTR-BUPLA', 'M_CUR_ACCT-BUPLA', 'M_INV_STCK-BUPLA', 'M_PST_ACCT-BUPLA',
-        'M_REC_CANC-BUPLA', 'M_REC_DISP-BUPLA', 'M_REC_EDIT-BUPLA', 'M_REC_SUSP-BUPLA',
-        'M_REV_ACCT-BUPLA', 'LOBR_BUPLA-BUPLA', 'LOBR_NFCDS-BUPLA', 'LOBR_NFIMP-BUPLA'
-    ],
-    'order type': [
-        'K_ORDER-AUFART', 'K_REPO_OPA-AUFART', 'K_AUFK_ART-AUFART', 'F_BKPF_ORD-AUFART',
-        'C_AFKO_AWA-AUFART', 'C_AFKO_AWK-AUFART', 'C_AFKO_CST-AUFART', 'C_AFKO_REL-AUFART',
-        'C_AFRU_AWK-AUFART', 'C_MPE_ASCR-AUFART', 'C_OAI_PLAN-AUFART', 'I_AER-AUFART',
-        'I_AUART-AUFART', 'I_EXCP_MO-AUFART', 'I_ILOA-AUFART', 'I_PHSE_CTL-AUFART',
-        'I_VORG_ORD-AUFART', 'P_DRL_COST-AUFART', 'DF_PMTRAIN-AUFART', 'DF_TRAIN_C-AUFART',
-        'DF_TRAIN_P-AUFART', '/CUM/CPEDT-AUFART', '/CUM/EFEDT-AUFART'
-    ],
-    'order types': [
-        'K_ORDER-AUFART', 'K_REPO_OPA-AUFART', 'K_AUFK_ART-AUFART', 'F_BKPF_ORD-AUFART',
-        'C_AFKO_AWA-AUFART', 'C_AFKO_AWK-AUFART', 'C_AFKO_CST-AUFART', 'C_AFKO_REL-AUFART',
-        'C_AFRU_AWK-AUFART', 'C_MPE_ASCR-AUFART', 'C_OAI_PLAN-AUFART', 'I_AER-AUFART',
-        'I_AUART-AUFART', 'I_EXCP_MO-AUFART', 'I_ILOA-AUFART', 'I_PHSE_CTL-AUFART',
-        'I_VORG_ORD-AUFART', 'P_DRL_COST-AUFART', 'DF_PMTRAIN-AUFART', 'DF_TRAIN_C-AUFART',
-        'DF_TRAIN_P-AUFART', '/CUM/CPEDT-AUFART', '/CUM/EFEDT-AUFART'
-    ],
-    'asset class': [
-        'A_S_ANLKL-ANLKL', 'A_B_ANLKL-ANLKL', 'A_M_ANLKL-ANLKL', 'A_B_BWART-ANLKL', 'A_S_MD-ANLKL'
-    ],
-    'credit segment': [
-        'F_UKM_SGMT-UKM_SGMNT', 'F_UKM_CLRA-UKM_SGMNT', 'F_UKM_DCDA-UKM_SGMNT', 'F_UKM_SUP-UKM_SGMNT'
-    ],
-    'costing variant': [
-        'K_KEKO-KLVAR'
-    ],
-    'person responsible': [
-        'C_PROJ_VNR-PS_VERNR', 'C_PRPS_VNR-PS_VERNR'
-    ],
-    'project type': [
-        'C_PRPS_ART-PS_PRART', '/S4PPM/PR1-PS_PRART'
-    ],
-    'release group': [
-        'M_EINK_FRG-FRGGR'
-    ],
-    'release code': [
-        'M_EINK_FRG-FRGCO', 'M_BANF_FRG-FRGCD'
-    ],
-    'storage location': [
-        'M_MSEG_LGO-LGORT', 'M_BEST_LGO-LGORT', 'M_BANF_LGO-LGORT', 'M_ANFR_LGO-LGORT',
-        'M_ANGB_LGO-LGORT', 'M_RAHM_LGO-LGORT', 'M_LPET_LGO-LGORT', 'M_QTN_LGO-LGORT',
-        'M_RFQ_LGO-LGORT', 'C_BACKFL-LGORT', '/ACCGO/NET-LGORT', 'O_OIJ_PROL-LGORT',
-        'O_SILO-LGORT', 'O_SILO1-LGORT'
-    ],
+# Minimal natural-language Excel header aliases -> SAP Field Name(s) ONLY.
+# Classification (ORG vs OBJECT) and all $VARBL / Object-Field mappings are resolved
+# 100% dynamically at runtime from excel-templates/Org_Levels.csv and Object_Levels.csv.
+HEADER_FIELD_ALIASES = {
+    'co area': ['KOKRS'],
+    'purchasing org': ['EKORG'],
+    'sales org': ['VKORG'],
+    'plant / valuation area': ['WERKS'],
+    'funds management area': ['FM_FIKRS'],
+    'funds center authorization group': ['FM_AUTHGRC'],
+    'warehouse number': ['LGNUM'],
+    'release group': ['FRGGR'],
+    'release code': ['FRGCO', 'FRGCD'],
+    'project type': ['PS_PRART'],
+    'person responsible': ['PS_VERNR'],
+    'credit segment': ['UKM_SGMNT'],
 }
 
 
@@ -265,6 +179,49 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
 
     clean = raw.replace('\n', ' ').strip()
     clean_lower = clean.lower()
+    stripped_paren = re.sub(r'\(.*?\)', '', clean).strip().lower()
+
+    def _text_variants(text):
+        """Returns exact lowercase text plus simple singular form (e.g. 'cost centers' -> 'cost center')."""
+        t = text.strip().lower()
+        out = [t] if t else []
+        if len(t) > 3 and t.endswith('s') and not t.endswith('ss'):
+            out.append(t[:-1])
+        return out
+
+    def _filter_non_org_pairs(pairs):
+        non_org = []
+        org_vars = []
+        for p in pairs:
+            fld_c = p.split('-', 1)[1].upper() if '-' in p else ''
+            if fld_c in org_field_to_varbl:
+                ov = org_field_to_varbl[fld_c]
+                if ov not in org_vars:
+                    org_vars.append(ov)
+            else:
+                if p not in non_org:
+                    non_org.append(p)
+        return non_org, org_vars
+
+    def _resolve_fields_dynamically(field_names):
+        """Resolves SAP field name(s) dynamically: Org_Levels.csv FIRST, then Object_Levels.csv."""
+        org_vars = []
+        obj_matches = []
+        for fld in field_names:
+            f_up = fld.strip().upper()
+            if f_up in org_field_to_varbl:
+                ov = org_field_to_varbl[f_up]
+                if ov not in org_vars:
+                    org_vars.append(ov)
+            elif f_up in field_pairs_map:
+                for p in field_pairs_map[f_up]:
+                    if p not in obj_matches:
+                        obj_matches.append(p)
+        if org_vars:
+            return ('ORG', org_vars)
+        if obj_matches:
+            return ('OBJECT', obj_matches)
+        return None
 
     # =========================================================================
     # STEP 0: EXCLUDE TCODES (S_TCODE-TCD)
@@ -273,10 +230,11 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
         return ('SKIP_TCODE', 'S_TCODE-TCD')
 
     # =========================================================================
-    # STEP 1: CHECK IF ORGANIZATIONAL LEVEL
+    # STEP 1: DYNAMIC ORGANIZATIONAL LEVEL LOOKUP (100% from Org_Levels.csv)
     # =========================================================================
     # 1.1 Direct parenthesized variable in header, e.g., ($BUKRS), ($ERKRS), ($KOSTL), ($/SCWM/AREA)
-    # Also normalizes field-name typos like ($CEERKRS) -> $ERKRS via Org_Levels.csv
+    # Normalizes field-name typos like ($CEERKRS) -> $ERKRS via Org_Levels.csv;
+    # if a field is removed from Org_Levels.csv on another SAP system, falls back dynamically to Object_Levels.csv
     m_var = re.search(r'\(\$([A-Za-z0-9_/]+)\)', raw)
     if m_var:
         token = m_var.group(1).upper()
@@ -285,19 +243,21 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             return ('ORG', [cand_var])
         if token in org_field_to_varbl:
             return ('ORG', [org_field_to_varbl[token]])
-        return ('ORG', [org_ref_map.get(cand_var, org_ref_map.get(token, cand_var))])
+        if token in field_pairs_map:
+            return ('OBJECT', list(field_pairs_map[token]))
+        return ('ORG', [cand_var])
 
-    # 1.2 Standalone $VARBL in header (including namespace variables like $/SCWM/AREA)
+    # 1.2 Standalone $VARBL in header (strictly validated against Org_Levels.csv)
     m_dollar = re.search(r'\$([A-Za-z0-9_/]+)', raw)
     if m_dollar:
         token = m_dollar.group(1).upper()
         cand_var = f"${token}"
-        if cand_var in org_varbl_set or cand_var in COMMON_ORG_SYNONYMS.values():
+        if cand_var in org_varbl_set:
             return ('ORG', [cand_var])
         if token in org_field_to_varbl:
             return ('ORG', [org_field_to_varbl[token]])
 
-    # 1.3 Check parenthesized field name if it is an Org Level (e.g. (BUKRS), (KOSTL), (CEERKRS), (/SCWM/AREA))
+    # 1.3 Parenthesized field/variable token if present in Org_Levels.csv (e.g. (BUKRS), (KOSTL), (/SCWM/AREA))
     m_paren = re.search(r'\((.*?)\)', clean)
     if m_paren:
         inside = m_paren.group(1).strip()
@@ -313,21 +273,18 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             if t_clean in org_ref_map:
                 return ('ORG', [org_ref_map[t_clean]])
 
-    # 1.4 Check common business synonyms
-    stripped_paren = re.sub(r'\(.*?\)', '', clean).strip().lower()
-    if stripped_paren in COMMON_ORG_SYNONYMS:
-        return ('ORG', [COMMON_ORG_SYNONYMS[stripped_paren]])
-    if clean_lower in COMMON_ORG_SYNONYMS:
-        return ('ORG', [COMMON_ORG_SYNONYMS[clean_lower]])
+    # 1.4 Org_Levels.csv descriptions, bare USORG field names, or $VARBL (with simple plural normalization)
+    for base_txt in (stripped_paren, clean_lower):
+        for cand_l in _text_variants(base_txt):
+            cand_u = cand_l.upper()
+            if cand_u in org_field_to_varbl:
+                return ('ORG', [org_field_to_varbl[cand_u]])
+            if cand_u in org_varbl_set:
+                return ('ORG', [cand_u])
+            if cand_l in org_ref_map:
+                return ('ORG', [org_ref_map[cand_l]])
 
-    # 1.5 Check Org_Levels.csv reference (descriptions, bare USORG field names, or $VARBL)
-    for cand_key in (stripped_paren, clean_lower, stripped_paren.upper(), clean.upper()):
-        if cand_key in org_field_to_varbl:
-            return ('ORG', [org_field_to_varbl[cand_key]])
-        if cand_key in org_ref_map:
-            return ('ORG', [org_ref_map[cand_key]])
-
-    # 1.6 Check if header is an explicit OBJECT-FIELD whose field is an Org Level (e.g. F_BKPF_BUK-BUKRS, K_CSKS-KOSTL)
+    # 1.5 Explicit OBJECT-FIELD in header whose field is in Org_Levels.csv (e.g. F_BKPF_BUK-BUKRS, K_CSKS-KOSTL)
     m_pair_std = re.search(r'([A-Za-z0-9_/]{3,10})[-:.]([A-Za-z0-9_/]{2,10})', raw)
     if m_pair_std:
         fld_part = m_pair_std.group(2).upper()
@@ -335,37 +292,17 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             return ('ORG', [org_field_to_varbl[fld_part]])
 
     # =========================================================================
-    # STEP 2: CHECK IF AUTHORIZATION OBJECT / FIELD (Non-Org)
+    # STEP 2: DYNAMIC ALIAS & AUTHORIZATION OBJECT LOOKUP (Org_Levels.csv -> Object_Levels.csv)
     # =========================================================================
-    def _filter_non_org_pairs(pairs):
-        non_org = []
-        org_vars = []
-        for p in pairs:
-            fld_c = p.split('-', 1)[1].upper() if '-' in p else ''
-            if fld_c in org_field_to_varbl:
-                ov = org_field_to_varbl[fld_c]
-                if ov not in org_vars:
-                    org_vars.append(ov)
-            else:
-                if p not in non_org:
-                    non_org.append(p)
-        return non_org, org_vars
+    # 2.1 Natural-language header aliases -> resolved dynamically against Org_Levels.csv first, then Object_Levels.csv
+    for base_txt in (stripped_paren, clean_lower):
+        for cand_l in _text_variants(base_txt):
+            if cand_l in HEADER_FIELD_ALIASES:
+                resolved = _resolve_fields_dynamically(HEADER_FIELD_ALIASES[cand_l])
+                if resolved:
+                    return resolved
 
-    # 2.1 Check common business object fields mapping first (e.g. Storage Location, Order Type...)
-    if stripped_paren in COMMON_OBJECT_FIELDS:
-        non_org, org_vars = _filter_non_org_pairs(COMMON_OBJECT_FIELDS[stripped_paren])
-        if non_org:
-            return ('OBJECT', non_org)
-        if org_vars:
-            return ('ORG', org_vars)
-    if clean_lower in COMMON_OBJECT_FIELDS:
-        non_org, org_vars = _filter_non_org_pairs(COMMON_OBJECT_FIELDS[clean_lower])
-        if non_org:
-            return ('OBJECT', non_org)
-        if org_vars:
-            return ('ORG', org_vars)
-
-    # 2.2 Check parenthesized content: could be single or comma-separated objects/fields
+    # 2.2 Parenthesized content: single or comma-separated OBJECT-FIELD, OBJECT, or FIELD tokens
     if m_paren:
         inside = m_paren.group(1).strip()
         tokens = [t.strip().upper() for t in inside.split(',') if t.strip()]
@@ -375,11 +312,11 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             # Strip 'FIELD ' or 'FLD ' prefix if present, e.g. "FIELD PS_ACTVT" -> "PS_ACTVT"
             t_clean_fld = re.sub(r'^(FIELD|FLD)\s+', '', t)
 
-            # Token is an explicit OBJECT-FIELD (e.g. F_BKPF_BUK-BUKRS or F_BKPF_BUK:BUKRS)
+            # Token is an explicit OBJECT-FIELD (e.g. F_BKPF_BUK-BUKRS or C_PROJ_VNR-PS_VERNR)
             if '-' in t_clean_fld or ':' in t_clean_fld or '.' in t_clean_fld:
                 norm_pair = re.sub(r'[:.]', '-', t_clean_fld)
                 fld_cand = norm_pair.split('-', 1)[1] if '-' in norm_pair else ''
-                # Protect: If field belongs to Org Levels (USORG), redirect to Org Level
+                # Protect: If field belongs to Org_Levels.csv (USORG), redirect to Org Level
                 if fld_cand in org_field_to_varbl:
                     return ('ORG', [org_field_to_varbl[fld_cand]])
                 matched_pairs.append(norm_pair)
@@ -414,7 +351,7 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
                     matched_pairs.append(chosen)
 
             # Token is a FIELD name (e.g. FRGGR, FRGCO, LGORT, AUFART, PS_ACTVT)
-            # Match ALL objects in SAP containing this field!
+            # Match ALL objects in Object_Levels.csv containing this field
             if t_clean_fld in field_pairs_map:
                 for p in field_pairs_map[t_clean_fld]:
                     if p not in matched_pairs:
@@ -427,7 +364,7 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             if org_vars:
                 return ('ORG', org_vars)
 
-    # 2.3 Check standalone OBJECT-FIELD in header
+    # 2.3 Standalone OBJECT-FIELD in header
     if m_pair_std:
         fld_part = m_pair_std.group(2).upper()
         if fld_part in org_field_to_varbl:
@@ -436,10 +373,21 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
         if pair in obj_pairs:
             return ('OBJECT', [pair])
 
-    # 2.4 Check Object_Levels.csv field description dictionary (returns all non-org matching pairs)
-    for desc_key in (stripped_paren, clean_lower):
-        if desc_key in obj_desc_dict:
-            non_org, org_vars = _filter_non_org_pairs(obj_desc_dict[desc_key])
+    # 2.4 Object_Levels.csv field description dictionary (with simple plural normalization)
+    for base_txt in (stripped_paren, clean_lower):
+        for desc_key in _text_variants(base_txt):
+            if desc_key in obj_desc_dict:
+                non_org, org_vars = _filter_non_org_pairs(obj_desc_dict[desc_key])
+                if non_org:
+                    return ('OBJECT', non_org)
+                if org_vars:
+                    return ('ORG', org_vars)
+
+    # 2.5 Bare non-org FIELD name in header (e.g. LGORT, AUFART, BUPLA, FRGGR)
+    for base_txt in (stripped_paren, clean_lower):
+        cand_u = base_txt.upper()
+        if cand_u in field_pairs_map:
+            non_org, org_vars = _filter_non_org_pairs(field_pairs_map[cand_u])
             if non_org:
                 return ('OBJECT', non_org)
             if org_vars:
