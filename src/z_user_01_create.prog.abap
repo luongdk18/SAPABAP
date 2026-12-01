@@ -731,13 +731,21 @@ FORM upload_and_parse_file USING iv_file TYPE localfile.
     PERFORM clean_cell CHANGING lv_c1.
     DATA(lv_c1_up) = to_upper( lv_c1 ).
 
-    " Validate header row against wrong CSV types
+    " Validate header row against wrong CSV types (token-based to avoid false positives on 'Job Role' / 'Carole')
     IF lv_line_idx = 1.
-      DATA(lv_hdr_line) = to_upper( lv_line ).
-      IF lv_hdr_line CS 'ROLE' OR lv_hdr_line CS 'TCODE'
-         OR lv_hdr_line CS 'ORG_LEVEL' OR lv_hdr_line CS 'OBJECT-FIELD'
-         OR lv_hdr_line CS 'VALUE-LOW'
-         OR lv_hdr_line CS 'PARAMETER ID' OR lv_hdr_line CS 'PARAMATER ID'.
+      DATA(lv_bad_u1_hdr) = abap_false.
+      LOOP AT lt_tokens INTO DATA(lv_chk_htok).
+        DATA(lv_chk_hu) = to_upper( condense( lv_chk_htok ) ).
+        IF lv_chk_hu = 'ROLE' OR lv_chk_hu = 'ROLE NAME' OR lv_chk_hu = 'ROLE_NAME'
+           OR lv_chk_hu = 'MASTER ROLE' OR lv_chk_hu = 'DERIVED ROLE' OR lv_chk_hu = 'COMPOSITE ROLE'
+           OR lv_chk_hu = 'SINGLE ROLE' OR lv_chk_hu = 'AGR_NAME' OR lv_chk_hu = 'TCODE'
+           OR lv_chk_hu = 'ORG_LEVEL' OR lv_chk_hu = 'OBJECT-FIELD' OR lv_chk_hu = 'VALUE-LOW'
+           OR lv_chk_hu = 'PARAMETER ID' OR lv_chk_hu = 'PARAMATER ID'.
+          lv_bad_u1_hdr = abap_true.
+          EXIT.
+        ENDIF.
+      ENDLOOP.
+      IF lv_bad_u1_hdr = abap_true.
         MESSAGE 'Invalid CSV header for Z_USER_01_CREATE. Expected: Username, Full Name, Email, Phone No., Department, Function.' TYPE 'E'.
       ENDIF.
     ENDIF.
@@ -1059,11 +1067,28 @@ FORM process_users.
       ENDIF.
     ENDIF.
 
-    " Check user existence in USR02
-    SELECT SINGLE bname FROM usr02 INTO @lv_usr02_bname
+    " Check user existence in USR02 and enforce per-user S_USER_GRP authority on existing users
+    DATA lv_usr02_class TYPE xuclass.
+    CLEAR lv_usr02_class.
+    SELECT SINGLE bname, class FROM usr02 INTO ( @lv_usr02_bname, @lv_usr02_class )
       WHERE bname = @ls_user-username.
     IF sy-subrc = 0.
       lv_exists = abap_true.
+      DATA(lv_u1_req_act) = COND activ_auth(
+        WHEN p_test = abap_true OR p_upd = abap_false THEN '03'
+        ELSE '02' ).
+      AUTHORITY-CHECK OBJECT 'S_USER_GRP'
+        ID 'CLASS' FIELD lv_usr02_class
+        ID 'ACTVT' FIELD lv_u1_req_act.
+      IF sy-subrc <> 0.
+        ls_res-status     = gc_status_err.
+        ls_res-action     = 'ERROR'.
+        ls_res-username   = ls_user-username.
+        ls_res-fullname   = ls_user-fullname.
+        ls_res-message    = |No authorization for user '{ ls_user-username }' in group '{ lv_usr02_class }' (S_USER_GRP { lv_u1_req_act }).|.
+        APPEND ls_res TO gt_results.
+        CONTINUE.
+      ENDIF.
     ELSE.
       lv_exists = abap_false.
     ENDIF.
@@ -1106,18 +1131,28 @@ FORM process_users.
       lv_pwd_from_file = abap_false.
     ENDIF.
 
-    " Generate Initial Password if empty (for new user or when password reset is requested)
+    " Generate Initial Password only for live runs (show placeholder in Simulation; keep plaintext on success)
     IF lv_exists = abap_false.
-      IF ls_user-password IS INITIAL.
-        PERFORM generate_initial_password CHANGING ls_user-password.
-      ENDIF.
-      ls_res-password = ls_user-password.
-    ELSE.
-      IF p_upd = abap_true AND p_pwd = abap_true.
+      IF p_test = abap_true.
+        ls_res-password = COND #( WHEN lv_pwd_from_file = abap_true THEN ls_user-password
+                                  ELSE '(Auto-generated on live run)' ).
+      ELSE.
         IF ls_user-password IS INITIAL.
           PERFORM generate_initial_password CHANGING ls_user-password.
         ENDIF.
         ls_res-password = ls_user-password.
+      ENDIF.
+    ELSE.
+      IF p_upd = abap_true AND p_pwd = abap_true.
+        IF p_test = abap_true.
+          ls_res-password = COND #( WHEN lv_pwd_from_file = abap_true THEN ls_user-password
+                                    ELSE '(Auto-generated on live run)' ).
+        ELSE.
+          IF ls_user-password IS INITIAL.
+            PERFORM generate_initial_password CHANGING ls_user-password.
+          ENDIF.
+          ls_res-password = ls_user-password.
+        ENDIF.
       ELSE.
         CLEAR ls_user-password.
         ls_res-password = '(Unchanged)'.
@@ -1133,6 +1168,7 @@ FORM process_users.
 
     " Validation 3: Full Name must not be initial (BAPIADDR3-LASTNAME is mandatory)
     IF ls_user-fullname IS INITIAL.
+      CLEAR ls_res-password.
       ls_res-status  = gc_status_err.
       ls_res-action  = 'ERROR'.
       ls_res-message = 'Full Name is empty (SAP Last Name is mandatory).'.
@@ -1164,6 +1200,7 @@ FORM process_users.
 
         IF lv_has_err = abap_true.
           CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+          CLEAR ls_res-password.
           ls_res-status  = gc_status_err.
           ls_res-action  = 'ERROR'.
           ls_res-message = lv_errmsg && lv_email_note.
@@ -1325,6 +1362,7 @@ FORM process_users.
 
           IF lv_has_err = abap_true.
             CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+            CLEAR ls_res-password.
             ls_res-status  = gc_status_err.
             ls_res-action  = 'ERROR'.
             ls_res-message = lv_errmsg && lv_email_note.

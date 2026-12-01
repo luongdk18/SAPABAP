@@ -571,10 +571,16 @@ FORM aggregate_input_data.
       CONTINUE.
     ENDIF.
 
-    " Strict pre-validation for ACTVT field: uppercase, max 2 chars, valid wildcards/ranges
+    " Strict pre-validation for ACTVT field: uppercase, zero-pad 1-digit numbers (Excel strips '0'), max 2 chars
     IF lv_field = 'ACTVT'.
       TRANSLATE lv_low_str  TO UPPER CASE.
       TRANSLATE lv_high_str TO UPPER CASE.
+      IF strlen( lv_low_str ) = 1 AND lv_low_str CO '0123456789'.
+        lv_low_str = |0{ lv_low_str }|.
+      ENDIF.
+      IF strlen( lv_high_str ) = 1 AND lv_high_str CO '0123456789'.
+        lv_high_str = |0{ lv_high_str }|.
+      ENDIF.
       IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
          OR strlen( lv_low_str ) > 2
          OR strlen( lv_high_str ) > 2
@@ -673,6 +679,10 @@ FORM process_activity_update.
         lv_tech_skipped  TYPE i,
         lv_tech_det      TYPE string,
         lt_seen_tech     TYPE HASHED TABLE OF xuobject WITH UNIQUE KEY table_line,
+        lv_basis_skipped TYPE i,
+        lv_basis_det     TYPE string,
+        lt_seen_basis    TYPE HASHED TABLE OF xuobject WITH UNIQUE KEY table_line,
+        lv_elig_cnt      TYPE i,
         lv_upd_cnt       TYPE i,
         lv_upd_det       TYPE string,
         lv_vals_str      TYPE string,
@@ -711,6 +721,7 @@ FORM process_activity_update.
            lv_agr_chk, lv_parent_chk, lt_obj_auth, lt_active_1250,
            lt_flds, lt_obj_all, lt_matched_objs, lt_seen_vals, lt_seen_upd_objs,
            lv_role_modified, lv_org_skipped, lv_tech_skipped, lv_tech_det, lt_seen_tech,
+           lv_basis_skipped, lv_basis_det, lt_seen_basis, lv_elig_cnt,
            lv_upd_cnt, lv_upd_det, lv_vals_str, lv_flds_str, lv_mod1250, lv_save_err,
            lv_gen_subrc, lv_gen_err, lv_chk_color, lv_chk_msg,
            lv_sval_abort, lv_sval_msg.
@@ -800,6 +811,8 @@ FORM process_activity_update.
     " -----------------------------------------------------------------
     " 2. Read Existing Authorization Objects & Field Values via PFCG FM
     " -----------------------------------------------------------------
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+
     CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
       EXPORTING
         activity_group    = ls_role-agr_name
@@ -931,6 +944,23 @@ FORM process_activity_update.
         IF NOT line_exists( lt_active_1250[ object = ls_pt-object auth = ls_pt-auth ] ).
           CONTINUE.
         ENDIF.
+        " Protect sensitive Basis/Security objects from bulk ACTVT overwrite
+        IF lv_target_field = 'ACTVT'
+           AND ( ls_pt-object = 'S_RFC' OR ls_pt-object = 'S_GUI'
+                 OR ls_pt-object = 'S_TABU_DIS' OR ls_pt-object = 'S_TABU_NAM'
+                 OR ls_pt-object = 'S_DEVELOP' OR ls_pt-object = 'S_DATASET'
+                 OR ls_pt-object CP 'S_USER_*' ).
+          IF NOT line_exists( lt_seen_basis[ table_line = ls_pt-object ] ).
+            INSERT ls_pt-object INTO TABLE lt_seen_basis.
+            lv_basis_skipped = lv_basis_skipped + 1.
+            IF lv_basis_det IS INITIAL.
+              lv_basis_det = ls_pt-object.
+            ELSEIF strlen( lv_basis_det ) < 120.
+              lv_basis_det = |{ lv_basis_det }, { ls_pt-object }|.
+            ENDIF.
+          ENDIF.
+          CONTINUE.
+        ENDIF.
         READ TABLE lt_obj_auth WITH KEY object = ls_pt-object auth = ls_pt-auth TRANSPORTING NO FIELDS.
         IF sy-subrc <> 0.
           APPEND VALUE ty_obj_auth( object = ls_pt-object auth = ls_pt-auth ) TO lt_obj_auth.
@@ -990,12 +1020,9 @@ FORM process_activity_update.
             ELSEIF ls_tz_chk-val_low CA '*+'.
               DATA(lv_tz_pat) = condense( CONV string( ls_tz_chk-val_low ) ).
               IF lv_tz_pat CO 'ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789*+'.
-                REPLACE ALL OCCURRENCES OF '+' IN lv_tz_pat WITH '.'.
-                REPLACE ALL OCCURRENCES OF '*' IN lv_tz_pat WITH '.*'.
-                lv_tz_pat = |^{ lv_tz_pat }$|.
                 LOOP AT gt_tactz INTO ls_tz_r WHERE brobj = ls_oa-object.
-                  FIND PCRE lv_tz_pat IN ls_tz_r-actvt RESPECTING CASE.
-                  IF sy-subrc = 0.
+                  DATA(lv_tz_act_str) = condense( CONV string( ls_tz_r-actvt ) ).
+                  IF lv_tz_act_str CP lv_tz_pat.
                     READ TABLE lt_obj_csv_vals
                       WITH KEY val_low = ls_tz_r-actvt val_high = space TRANSPORTING NO FIELDS.
                     IF sy-subrc <> 0.
@@ -1036,6 +1063,7 @@ FORM process_activity_update.
         ELSE.
           lt_obj_csv_vals = lt_csv_vals.
         ENDIF.
+        lv_elig_cnt = lv_elig_cnt + 1.
 
         LOOP AT lt_pt1251 INTO DATA(ls_cur)
           WHERE object = ls_oa-object AND auth = ls_oa-auth AND field = lv_target_field
@@ -1228,8 +1256,10 @@ FORM process_activity_update.
             OTHERS         = 0.
       ENDIF.
       ls_res-status = gc_status_warn.
-      ls_res-action = 'NO-FIELD'.
-      IF lv_org_skipped IS NOT INITIAL.
+      ls_res-action = COND #( WHEN lv_basis_skipped > 0 THEN 'SKIPPED' ELSE 'NO-FIELD' ).
+      IF lv_basis_skipped > 0.
+        ls_res-message = |Protected { lv_basis_skipped } Basis/Security object(s) [{ lv_basis_det }] (no other objects contain '{ lv_flds_str }').|.
+      ELSEIF lv_org_skipped IS NOT INITIAL.
         ls_res-message = |Skipped Org Level field(s) [{ lv_org_skipped }] (use Z_ROLE_03A_UPDATE_ORG instead).|.
       ELSE.
         ls_res-message = |No objects in role contain target field '{ lv_flds_str }'. Kept unchanged.|.
@@ -1249,7 +1279,23 @@ FORM process_activity_update.
           EXCEPTIONS
             OTHERS         = 0.
       ENDIF.
-      ls_res-status  = COND #( WHEN lv_tech_skipped > 0 OR lv_org_skipped IS NOT INITIAL
+      IF lv_elig_cnt = 0.
+        ls_res-status  = gc_status_warn.
+        ls_res-action  = 'SKIPPED'.
+        ls_res-message = |No TACTZ-eligible object(s) matched field '{ lv_flds_str }' (all skipped/protected).|.
+        IF lv_tech_skipped > 0.
+          ls_res-message = |{ ls_res-message } Preserved { lv_tech_skipped } TACTZ-incompatible object(s) [{ lv_tech_det }].|.
+        ENDIF.
+        IF lv_basis_skipped > 0.
+          ls_res-message = |{ ls_res-message } Protected { lv_basis_skipped } Basis/Security object(s) [{ lv_basis_det }].|.
+        ENDIF.
+        IF lv_org_skipped IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Org Level field(s) [{ lv_org_skipped }] skipped.|.
+        ENDIF.
+        APPEND ls_res TO gt_results.
+        CONTINUE.
+      ENDIF.
+      ls_res-status  = COND #( WHEN lv_tech_skipped > 0 OR lv_basis_skipped > 0 OR lv_org_skipped IS NOT INITIAL
                                THEN gc_status_warn ELSE gc_status_ok ).
       ls_res-action  = 'UP-TO-DATE'.
       ls_res-message = |All eligible object(s) with field '{ lv_flds_str }' already match target values.|.
@@ -1319,6 +1365,9 @@ FORM process_activity_update.
       IF lv_tech_skipped > 0.
         ls_res-message = |{ ls_res-message } Preserved { lv_tech_skipped } TACTZ-incompatible object(s) [{ lv_tech_det }].|.
       ENDIF.
+      IF lv_basis_skipped > 0.
+        ls_res-message = |{ ls_res-message } Protected { lv_basis_skipped } Basis/Security object(s) [{ lv_basis_det }].|.
+      ENDIF.
       IF lv_org_skipped IS NOT INITIAL.
         ls_res-message = |{ ls_res-message } Org Level field(s) [{ lv_org_skipped }] skipped.|.
       ENDIF.
@@ -1332,10 +1381,17 @@ FORM process_activity_update.
     IF p_test = abap_true.
       ls_res-status  = gc_status_ok.
       ls_res-action  = 'SIMULATE'.
-      ls_res-message = |[Simulated] { lv_upd_cnt } auth instance(s) across { lines( lt_matched_objs ) } object(s) will be updated: { lv_vals_str }.|.
+      ls_res-message = |[Simulated] { lv_upd_cnt } auth instance(s) across { lines( lt_seen_upd_objs ) } object(s) will be updated: { lv_vals_str }.|.
+      IF lv_parent_chk IS NOT INITIAL.
+        ls_res-message = |{ ls_res-message } [Note: Derived of { lv_parent_chk } - PFCG Adjust from Master will overwrite non-org changes].|.
+      ENDIF.
       IF lv_tech_skipped > 0.
         ls_res-status  = gc_status_warn.
         ls_res-message = |{ ls_res-message } Preserved { lv_tech_skipped } TACTZ-incompatible object(s) [{ lv_tech_det }].|.
+      ENDIF.
+      IF lv_basis_skipped > 0.
+        ls_res-status  = gc_status_warn.
+        ls_res-message = |{ ls_res-message } Protected { lv_basis_skipped } Basis/Security object(s) [{ lv_basis_det }].|.
       ENDIF.
       IF lv_org_skipped IS NOT INITIAL.
         ls_res-status  = gc_status_warn.
@@ -1375,25 +1431,6 @@ FORM process_activity_update.
       ls_res-message = lv_save_err.
       APPEND ls_res TO gt_results.
       CONTINUE.
-    ENDIF.
-
-    IF lv_enq_held = abap_false.
-      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
-        EXPORTING
-          activity_group          = ls_role-agr_name
-          no_dialog               = 'X'
-        EXCEPTIONS
-          foreign_lock            = 1
-          transport_check_problem = 2
-          OTHERS                  = 3.
-
-      IF sy-subrc <> 0.
-        ls_res-status  = gc_status_err.
-        ls_res-action  = 'ERROR'.
-        ls_res-message = |Role '{ ls_role-agr_name }' is locked or cannot be enqueued (sy-subrc = { sy-subrc }).|.
-        APPEND ls_res TO gt_results.
-        CONTINUE.
-      ENDIF.
     ENDIF.
 
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
@@ -1497,11 +1534,22 @@ FORM process_activity_update.
       ENDIF.
     ENDIF.
 
+    IF lv_parent_chk IS NOT INITIAL.
+      ls_res-message = |{ ls_res-message } [Note: Derived of { lv_parent_chk } - PFCG Adjust from Master will overwrite non-org changes].|.
+    ENDIF.
+
     IF lv_tech_skipped > 0.
       IF ls_res-status = gc_status_ok.
         ls_res-status = gc_status_warn.
       ENDIF.
       ls_res-message = |{ ls_res-message } Preserved { lv_tech_skipped } TACTZ-incompatible object(s) [{ lv_tech_det }].|.
+    ENDIF.
+
+    IF lv_basis_skipped > 0.
+      IF ls_res-status = gc_status_ok.
+        ls_res-status = gc_status_warn.
+      ENDIF.
+      ls_res-message = |{ ls_res-message } Protected { lv_basis_skipped } Basis/Security object(s) [{ lv_basis_det }].|.
     ENDIF.
 
     IF lv_org_skipped IS NOT INITIAL.
@@ -1531,61 +1579,34 @@ FORM check_act_s_user_val USING    pv_object TYPE xuobject
   lv_lo = COND xuval( WHEN pv_low = ''' ''' OR pv_low = '''''' THEN space ELSE pv_low ).
   lv_hi = COND xuval( WHEN pv_high = ''' ''' OR pv_high = '''''' THEN space ELSE pv_high ).
 
-  IF pv_object = 'S_TCODE' AND pv_field = 'TCD'.
-    AUTHORITY-CHECK OBJECT 'S_USER_TCD'
-      ID 'TCD' DUMMY.
+  AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+    ID 'OBJECT'     FIELD pv_object
+    ID 'AUTH_FIELD' FIELD pv_field
+    ID 'AUTH_VALUE' DUMMY.
+  IF sy-subrc <> 0.
+    cv_abort = abap_true.
+    cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field }.|.
+    RETURN.
+  ENDIF.
+  IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo CA '*+'.
+    AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+      ID 'OBJECT'     FIELD pv_object
+      ID 'AUTH_FIELD' FIELD pv_field
+      ID 'AUTH_VALUE' FIELD '*'.
     IF sy-subrc <> 0.
       cv_abort = abap_true.
-      cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field }.|.
+      cv_msg   = |No authorization (S_USER_VAL '*') for interval/pattern { pv_object }-{ pv_field } [{ pv_low }-{ pv_high }].|.
       RETURN.
-    ENDIF.
-    IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo = '*'.
-      AUTHORITY-CHECK OBJECT 'S_USER_TCD'
-        ID 'TCD' FIELD '*'.
-      IF sy-subrc <> 0.
-        cv_abort = abap_true.
-        cv_msg   = |No authorization (S_USER_TCD '*') for { pv_object }-{ pv_field } = '{ pv_low }'.|.
-        RETURN.
-      ENDIF.
-    ELSE.
-      AUTHORITY-CHECK OBJECT 'S_USER_TCD'
-        ID 'TCD' FIELD lv_lo.
-      IF sy-subrc <> 0.
-        cv_abort = abap_true.
-        cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
-        RETURN.
-      ENDIF.
     ENDIF.
   ELSE.
     AUTHORITY-CHECK OBJECT 'S_USER_VAL'
       ID 'OBJECT'     FIELD pv_object
       ID 'AUTH_FIELD' FIELD pv_field
-      ID 'AUTH_VALUE' DUMMY.
+      ID 'AUTH_VALUE' FIELD lv_lo.
     IF sy-subrc <> 0.
       cv_abort = abap_true.
-      cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field }.|.
+      cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
       RETURN.
-    ENDIF.
-    IF pv_high IS NOT INITIAL AND lv_hi <> lv_lo.
-      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-        ID 'OBJECT'     FIELD pv_object
-        ID 'AUTH_FIELD' FIELD pv_field
-        ID 'AUTH_VALUE' FIELD '*'.
-      IF sy-subrc <> 0.
-        cv_abort = abap_true.
-        cv_msg   = |No authorization (S_USER_VAL '*') for interval { pv_object }-{ pv_field } [{ pv_low }-{ pv_high }].|.
-        RETURN.
-      ENDIF.
-    ELSE.
-      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
-        ID 'OBJECT'     FIELD pv_object
-        ID 'AUTH_FIELD' FIELD pv_field
-        ID 'AUTH_VALUE' FIELD lv_lo.
-      IF sy-subrc <> 0.
-        cv_abort = abap_true.
-        cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
-        RETURN.
-      ENDIF.
     ENDIF.
   ENDIF.
 ENDFORM.

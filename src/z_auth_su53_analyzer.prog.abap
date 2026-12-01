@@ -66,13 +66,6 @@ TYPES: BEGIN OF ty_agg_val,
 
 TYPES: tt_agg_val TYPE STANDARD TABLE OF ty_agg_val WITH DEFAULT KEY.
 
-TYPES: BEGIN OF ty_agg_obj,
-         object TYPE tobj-objct,
-         values TYPE tt_agg_val,
-       END OF ty_agg_obj.
-
-TYPES: tt_agg_obj TYPE STANDARD TABLE OF ty_agg_obj WITH KEY object.
-
 TYPES: BEGIN OF ty_combo_org,
          field TYPE xufield,
          varbl TYPE usorg-varbl,
@@ -2531,7 +2524,10 @@ FORM add_selected_auths_to_role.
                   INSERT ls_uo_m-varbl INTO TABLE lt_tobj_vars.
                 ENDIF.
               ELSE.
-                lv_chk_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE space ).
+                DATA(lv_crit_na1) = xsdbool(
+                  ls_na-object = 'S_RFCACL'
+                  AND ( lv_check_fld = 'RFC_SYSID' OR lv_check_fld = 'RFC_CLIENT' OR lv_check_fld = 'RFC_USER' ) ).
+                lv_chk_val = COND xuval( WHEN p_star = abap_true AND lv_crit_na1 = abap_false THEN '*' ELSE space ).
                 PERFORM check_s_user_val_nonorg USING ls_na-object lv_check_fld lv_chk_val space
                                               CHANGING lv_chk_ok lv_chk_err.
                 IF lv_chk_ok = abap_false.
@@ -2539,7 +2535,8 @@ FORM add_selected_auths_to_role.
                   lv_sval_msg   = |{ lv_chk_err } (DUMMY field)|.
                   EXIT.
                 ENDIF.
-                <ls_any_fv>-low      = COND xuval( WHEN p_star = abap_true THEN '*' ELSE gc_blank_val ).
+                <ls_any_fv>-low      = COND xuval( WHEN p_star = abap_true AND lv_crit_na1 = abap_false
+                                                   THEN '*' ELSE gc_blank_val ).
                 <ls_any_fv>-high     = space.
                 <ls_any_fv>-modified = lv_touch_hdr_mod.
                 <ls_any_fv>-neu      = 'O'.
@@ -2559,7 +2556,10 @@ FORM add_selected_auths_to_role.
               lv_m_neu     = 'O'.
               INSERT ls_uo_m-varbl INTO TABLE lt_tobj_vars.
             ELSE.
-              lv_chk_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE space ).
+              DATA(lv_crit_na2) = xsdbool(
+                ls_na-object = 'S_RFCACL'
+                AND ( lv_check_fld = 'RFC_SYSID' OR lv_check_fld = 'RFC_CLIENT' OR lv_check_fld = 'RFC_USER' ) ).
+              lv_chk_val = COND xuval( WHEN p_star = abap_true AND lv_crit_na2 = abap_false THEN '*' ELSE space ).
               PERFORM check_s_user_val_nonorg USING ls_na-object lv_check_fld lv_chk_val space
                                             CHANGING lv_chk_ok lv_chk_err.
               IF lv_chk_ok = abap_false.
@@ -2567,7 +2567,8 @@ FORM add_selected_auths_to_role.
                 lv_sval_msg   = |{ lv_chk_err } (DUMMY field)|.
                 EXIT.
               ENDIF.
-              lv_m_def_val = COND xuval( WHEN p_star = abap_true THEN '*' ELSE gc_blank_val ).
+              lv_m_def_val = COND xuval( WHEN p_star = abap_true AND lv_crit_na2 = abap_false
+                                         THEN '*' ELSE gc_blank_val ).
               lv_m_mod     = lv_touch_hdr_mod.
               lv_m_neu     = 'O'.
               lv_tobj_mod  = abap_true.
@@ -2816,9 +2817,11 @@ FORM add_selected_auths_to_role.
   " 5. Selectively propagate ONLY the newly added object(s) / TCodes down to all derived child roles
   DATA: lv_der_count TYPE i VALUE 0.
 
+  DATA(lv_clicked_der) = COND agr_name( WHEN lv_is_derived = abap_true THEN gv_selected_role ELSE space ).
   IF lv_lead_read_err = abap_false
      AND lt_child_roles IS NOT INITIAL
-     AND ( lt_sel_objects IS NOT INITIAL OR lt_menu_tcodes IS NOT INITIAL ).
+     AND ( lt_sel_objects IS NOT INITIAL OR lt_menu_tcodes IS NOT INITIAL
+           OR ( lv_clicked_der IS NOT INITIAL AND lt_org_vals IS NOT INITIAL ) ).
     PERFORM derive_specific_objects
       USING lv_target_role
             lt_child_roles
@@ -2826,6 +2829,8 @@ FORM add_selected_auths_to_role.
             lt_menu_tcodes
             lt_auth_data
             lt_field_values
+            lv_clicked_der
+            lt_org_vals
       CHANGING lv_der_count lv_gen_failed.
   ENDIF.
 
@@ -3110,7 +3115,8 @@ FORM find_safe_auth_for_combo USING    ps_combo     TYPE ty_sel_combo
       ENDIF.
     ENDLOOP.
 
-    IF ( lv_need_add = 0 AND lv_broad_cnt = 0 )
+    IF ( lv_need_add = 0 AND lv_empty_cnt = 0 )
+       OR ( lv_need_add = 0 AND lv_broad_cnt = 0 )
        OR ( lv_need_add = 1 AND lv_empty_cnt = 0 AND lv_broad_cnt = 0 ).
       cv_auth = ls_ad-auth.
       RETURN.
@@ -4368,12 +4374,9 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
     EXCEPTIONS
       OTHERS         = 0.
 
-  " D3 + D4: Allow '*' for unmaintained Org Levels on Derived/Standalone only when lv_eff_star='X' & $ORGVALUE$ '*' passed
-  DATA(lv_fill_org_star) = COND char01(
-    WHEN lv_eff_star = abap_true
-         AND ( lv_parent IS NOT INITIAL OR lv_child IS INITIAL )
-         AND lv_star_auth_ok = abap_true
-    THEN 'X' ELSE ' ' ).
+  " Permitted unmaintained Org Levels were already filled explicitly in AGR_1252 above
+  " while exempting $RFC_SYSID/$RFC_CLIENT/$RFC_USER; keep fill_orgs_with_star = space.
+  DATA(lv_fill_org_star) = VALUE char01( ).
   DATA(lv_do_gen_prof) = COND char01(
     WHEN pv_allow_star = abap_false AND pv_rebuild = 'M' THEN space ELSE 'X' ).
 
@@ -4846,6 +4849,8 @@ FORM derive_specific_objects
         pt_menu_tcodes  TYPE tt_tcode
         pt_lead_1250    TYPE tt_pt1250
         pt_lead_1251    TYPE tt_pt1251
+        pv_clicked_der  TYPE agr_name
+        pt_clicked_orgs TYPE tt_org_val
   CHANGING cv_der_count  TYPE i
            cv_gen_failed TYPE abap_bool.
 
@@ -4875,7 +4880,8 @@ FORM derive_specific_objects
     RETURN.
   ENDIF.
 
-  IF pt_sel_objects IS INITIAL AND pt_menu_tcodes IS INITIAL.
+  IF pt_sel_objects IS INITIAL AND pt_menu_tcodes IS INITIAL
+     AND ( pv_clicked_der IS INITIAL OR pt_clicked_orgs IS INITIAL ).
     RETURN.
   ENDIF.
 
@@ -5044,6 +5050,32 @@ FORM derive_specific_objects
         ENDIF.
       ENDIF.
     ENDLOOP.
+
+    " Apply concrete SU53 org-level value(s) specifically to the clicked Derived Role (Master stays '-1')
+    IF lv_child_auth_abort = abap_false
+       AND pv_clicked_der IS NOT INITIAL AND lv_child_role = pv_clicked_der
+       AND pt_clicked_orgs IS NOT INITIAL.
+      DATA: lv_co_ok  TYPE abap_bool,
+            lv_co_err TYPE string.
+      LOOP AT pt_clicked_orgs INTO DATA(ls_co_req) WHERE varbl IS NOT INITIAL AND low IS NOT INITIAL.
+        READ TABLE lt_child_1252 TRANSPORTING NO FIELDS
+          WITH KEY varbl = ls_co_req-varbl low = ls_co_req-low high = space.
+        IF sy-subrc = 0.
+          CONTINUE.
+        ENDIF.
+        PERFORM check_s_user_val_org USING ls_co_req-varbl ls_co_req-low space
+                                     CHANGING lv_co_ok lv_co_err.
+        IF lv_co_ok = abap_false.
+          lv_child_auth_abort = abap_true.
+          EXIT.
+        ENDIF.
+        DELETE lt_child_1252 WHERE varbl = ls_co_req-varbl
+                               AND ( low IS INITIAL OR low = '-1' OR low = '$' )
+                               AND high IS INITIAL.
+        APPEND VALUE pt1252( varbl = ls_co_req-varbl low = ls_co_req-low high = space ) TO lt_child_1252.
+        lv_child_org_changed = abap_true.
+      ENDLOOP.
+    ENDIF.
 
     IF lv_child_auth_abort = abap_true.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -5617,12 +5649,35 @@ FORM derive_specific_objects
       COMMIT WORK AND WAIT.
     ENDIF.
 
-    " 7. Unlock child role BEFORE profile generation
+    " 7. Unlock child role BEFORE menu sync & profile generation
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
       EXPORTING
         activity_group = lv_child_role.
 
-    " 8. Regenerate profile for derived role (or verify/repair LED status if unchanged)
+    " 7b. Keep Derived Role menu (AGR_HIER/AGR_TCODES) synchronized with propagated S_TCODE
+    IF pt_menu_tcodes IS NOT INITIAL.
+      DATA: lt_ch_menu_tcds TYPE tt_tcode,
+            lv_ch_m_added   TYPE i,
+            lv_ch_m_failed  TYPE i,
+            lv_ch_m_ftxt    TYPE string,
+            lv_ch_m_abort   TYPE abap_bool.
+      lt_ch_menu_tcds = pt_menu_tcodes.
+      CLEAR: lv_ch_m_added, lv_ch_m_failed, lv_ch_m_ftxt, lv_ch_m_abort.
+      PERFORM add_tcodes_to_role_menu USING lv_child_role
+                                      CHANGING lt_ch_menu_tcds
+                                               lv_ch_m_added
+                                               lv_ch_m_failed
+                                               lv_ch_m_ftxt
+                                               lv_ch_m_abort.
+      IF lv_ch_m_abort = abap_true.
+        cv_gen_failed = abap_true.
+        PERFORM note_child_issue USING lv_child_role 'menu TCode sync failed'.
+      ELSEIF lv_ch_m_added > 0.
+        lv_has_changes = abap_true.
+      ENDIF.
+    ENDIF.
+
+    " 8. Regenerate profile ONLY when derived role actually changed (never touch unchanged children)
     IF lv_has_changes = abap_true OR lv_child_org_changed = abap_true.
       CLEAR lv_gen_subrc.
       PERFORM generate_role_profile USING lv_child_role ' ' abap_true abap_false
@@ -5635,38 +5690,6 @@ FORM derive_specific_objects
         CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
         cv_gen_failed = abap_true.
         PERFORM note_child_issue USING lv_child_role 'profile generation failed'.
-      ENDIF.
-    ELSE.
-      DATA: lv_dc_col TYPE char10,
-            lv_dc_msg TYPE char200,
-            lv_dc_act TYPE char01,
-            lv_dc_noa TYPE char01,
-            lv_dc_reb TYPE char01.
-      CLEAR: lv_dc_col, lv_dc_msg, lv_dc_act, lv_dc_noa, lv_dc_reb.
-      CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
-        EXPORTING
-          activity_group        = lv_child_role
-        IMPORTING
-          message_text          = lv_dc_msg
-          recommended_action    = lv_dc_act
-          led_color             = lv_dc_col
-          no_authorization_data = lv_dc_noa
-        EXCEPTIONS
-          OTHERS                = 1.
-      IF lv_dc_col <> 'GREEN' AND lv_dc_noa <> 'X'.
-        lv_dc_reb = COND char01( WHEN lv_dc_act = 'M' OR lv_dc_act = 'N' THEN 'M' ELSE ' ' ).
-        CLEAR lv_gen_subrc.
-        PERFORM generate_role_profile USING lv_child_role lv_dc_reb abap_true abap_false
-                                      CHANGING lv_gen_subrc.
-        IF lv_gen_subrc = 0.
-          COMMIT WORK AND WAIT.
-          cv_der_count = cv_der_count + 1.
-        ELSE.
-          ROLLBACK WORK.
-          CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-          cv_gen_failed = abap_true.
-          PERFORM note_child_issue USING lv_child_role 'profile generation failed'.
-        ENDIF.
       ENDIF.
     ENDIF.
 

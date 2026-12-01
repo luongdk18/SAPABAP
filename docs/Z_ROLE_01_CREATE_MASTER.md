@@ -35,9 +35,9 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 
 1. **Exact Description Spacing**: Reads role descriptions without destructive `CONDENSE`, preserving whitespace in role titles and menu folder names.
 2. **Comment Suppression**: Automatically removes the default SAP comment line (`"The role was created automatically..."`) from `AGR_TEXTS`.
-3. **Template Org Level Architecture (`-1`) & Open Authorization Auto-Fill (`p_star = 'X'`)**:
-   - Defaults Master Role Org Levels to `'-1'` in `AGR_1252` **prior** to runtime profile compilation (`'-1'` is non-initial and non-`$VARBL`, so SAP kernel `LSUPRNF1H`/`LSUPRNF22` compiles Master Roles to **100% GREEN**).
-   - When `p_star = 'X'` (Default), passes `fill_fields_with_star = 'X'` to `SUPRN_DARK_MANIPULATE_PROFILE` so all open non-org `AGR_1251` fields default to `'*'` and the Master Role finishes **100% GREEN** with zero open authorizations.
+3. **Template Org Level Architecture (`p_orgdef`) & Open Authorization Auto-Fill (`p_star = 'X'`)**:
+   - Controlled by `p_orgdef` (`DEFAULT 'X'`): when checked, normalizes all Master Role `AGR_1252` Org Levels to `'-1'` (`'-1'` is non-initial and non-`$VARBL`, so SAP compiles Master Roles to **100% GREEN**); when unchecked, sets non-RFC Master Org Levels to `'*'` (with `S_USER_VAL` check and `$RFC_*` exemption).
+   - Preserves all concrete SU24 proposal values (`MODIFIED = 'S'`) via `rebuild_auth_data = 'M'` (Merge), while `p_star = 'X'` passes `fill_fields_with_star = 'X'` to `SUPRN_DARK_MANIPULATE_PROFILE` so only open non-org `AGR_1251` fields fill with `'*'` and Master Roles finish **100% GREEN**.
    - Post-compilation, all Org Level fields in `AGR_1251` are verified/restored to their dynamic variable pointers (`$VARBL`) with Standard status (`MODIFIED = 'S'`, `NEU = 'O'`) while preserving decoupled concrete `'G'/'M'/'U'` overrides.
    - **UP-TO-DATE Profile Recovery**: Even when role menus already match (`UP-TO-DATE`), if `p_genprf = 'X'` and `PRGN_CHECK_PROFILE_STATUS` is not `'GREEN'` (and role has authorization data), compiles the Master Role profile (and adjusts child roles if enabled) so roles finish GREEN.
 4. **Automatic Child Derived Role Synchronization (`p_adjder = 'X'`)**:
@@ -65,7 +65,8 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 | `p_upd` | `checkbox` | `'X'` | Update existing roles (synchronize description & missing TCodes) |
 | `p_sync` | `checkbox` | `'X'` | Two-Way Sync Menu: when checked (`'X'`), removes surplus TCodes not in CSV; when unchecked (`' '`), appends missing TCodes only |
 | `p_genprf`| `checkbox` | `'X'` | Automatically generate authorization profiles in dark mode |
-| `p_star` | `checkbox` | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) and unmaintained child derived orgs (`AGR_1252`) with `'*'` for GREEN profiles (Master `AGR_1252` stays `'-1'`) |
+| `p_orgdef`| `checkbox` | `'X'` | **Master Org = -1 (Off = `*`)**: sets Master `AGR_1252` Org Levels to `'-1'` when checked, or `'*'` (excluding `$RFC_*`) when unchecked |
+| `p_star` | `checkbox` | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) and unmaintained child derived orgs (`AGR_1252`, excluding `$RFC_*`) with `'*'` for GREEN profiles |
 | `p_chktc` | `checkbox` | `'X'` | Verify transaction codes against table `TSTC` |
 | `p_adjder`| `checkbox` | `'X'` | Automatically push updated auth objects to child derived roles (preserves Org Levels) |
 

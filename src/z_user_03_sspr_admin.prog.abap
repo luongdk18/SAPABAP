@@ -227,8 +227,33 @@ FORM load_tokens_data.
       INTO TABLE @lt_tokens.
   ENDIF.
 
+  " Batch-fetch USR02-CLASS for per-user S_USER_GRP 03 display filtering
+  TYPES: BEGIN OF ty_usr_cls,
+           bname TYPE xubname,
+           class TYPE xuclass,
+         END OF ty_usr_cls.
+  DATA: lt_usr_cls TYPE HASHED TABLE OF ty_usr_cls WITH UNIQUE KEY bname,
+        lv_cls_chk TYPE xuclass.
+  CLEAR lt_usr_cls.
+  IF lt_tokens IS NOT INITIAL.
+    SELECT bname, class FROM usr02 INTO TABLE @lt_usr_cls
+      FOR ALL ENTRIES IN @lt_tokens
+      WHERE bname = @lt_tokens-bname.
+  ENDIF.
+
   LOOP AT lt_tokens INTO DATA(ls_tok).
-    CLEAR: ls_alv, lv_eff_stat.
+    CLEAR: ls_alv, lv_eff_stat, lv_cls_chk.
+
+    READ TABLE lt_usr_cls INTO DATA(ls_uc) WITH TABLE KEY bname = ls_tok-bname.
+    IF sy-subrc = 0.
+      lv_cls_chk = ls_uc-class.
+    ENDIF.
+    AUTHORITY-CHECK OBJECT 'S_USER_GRP'
+      ID 'CLASS' FIELD lv_cls_chk
+      ID 'ACTVT' FIELD '03'.
+    IF sy-subrc <> 0.
+      CONTINUE.
+    ENDIF.
 
     " Compute effective status BEFORE applying p_stat filter
     lv_eff_stat = ls_tok-status.
@@ -323,7 +348,9 @@ FORM display_alv.
         lo_events    TYPE REF TO cl_salv_events_table.
 
   IF gt_alv_data IS INITIAL.
-    MESSAGE 'No security tokens match the selection criteria.' TYPE 'S' DISPLAY LIKE 'W'.
+    IF p_clean = abap_false.
+      MESSAGE 'No security tokens match the selection criteria.' TYPE 'S' DISPLAY LIKE 'W'.
+    ENDIF.
     RETURN.
   ENDIF.
 

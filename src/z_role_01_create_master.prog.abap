@@ -84,6 +84,7 @@ SELECTION-SCREEN BEGIN OF BLOCK b_opt WITH FRAME TITLE b_tit2.
               p_upd    TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_sync   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_genprf TYPE abap_bool AS CHECKBOX DEFAULT 'X',
+              p_orgdef TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_star   TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_chktc  TYPE abap_bool AS CHECKBOX DEFAULT 'X',
               p_adjder TYPE abap_bool AS CHECKBOX DEFAULT 'X'.
@@ -101,6 +102,7 @@ INITIALIZATION.
   %_p_upd_%_app_%-text    = 'Update Existing Roles'.
   %_p_sync_%_app_%-text   = 'Two-Way Sync (Remove Surplus)'.
   %_p_genprf_%_app_%-text = 'Auto-Generate Auth Profiles'.
+  %_p_orgdef_%_app_%-text = 'Master Org = -1 (Off = "*")'.
   %_p_star_%_app_%-text   = 'Fill Open Fields with "*"'.
   %_p_chktc_%_app_%-text  = 'Validate TCodes in TSTC'.
   %_p_adjder_%_app_%-text = 'Adjust Child Derived Roles'.
@@ -868,12 +870,17 @@ FORM process_role_generation.
           ENDIF.
 
           IF lt_tcodes_to_add IS INITIAL AND lt_tcodes_to_del IS INITIAL.
-            DATA: lv_sim_col  TYPE char10,
-                  lv_sim_msg  TYPE char200,
-                  lv_sim_act  TYPE char01,
-                  lv_sim_noa  TYPE char01,
-                  lv_sim_star TYPE string.
-            CLEAR: lv_sim_col, lv_sim_msg, lv_sim_act, lv_sim_noa, lv_sim_star.
+            DATA: lv_sim_col   TYPE char10,
+                  lv_sim_msg   TYPE char200,
+                  lv_sim_act   TYPE char01,
+                  lv_sim_noa   TYPE char01,
+                  lv_sim_rc    TYPE sy-subrc,
+                  lv_sim_drift TYPE abap_bool,
+                  lv_sim_star  TYPE string,
+                  lv_org_lbl   TYPE string.
+            CLEAR: lv_sim_col, lv_sim_msg, lv_sim_act, lv_sim_noa, lv_sim_drift, lv_sim_star.
+            lv_sim_rc  = 1.
+            lv_org_lbl = COND #( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
             IF p_genprf = abap_true.
               CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
                 EXPORTING
@@ -885,23 +892,31 @@ FORM process_role_generation.
                   no_authorization_data = lv_sim_noa
                 EXCEPTIONS
                   OTHERS                = 1.
+              lv_sim_rc = sy-subrc.
             ENDIF.
+            PERFORM check_master_org_drift USING ls_role-agr_name CHANGING lv_sim_drift.
             DATA(lv_sim_need_prof) = xsdbool(
-              p_genprf = abap_true AND lv_sim_col <> 'GREEN'
-              AND NOT ( lt_tcodes_to_keep IS INITIAL AND lv_sim_noa = 'X' ) ).
+              p_genprf = abap_true
+              AND ( ( lv_sim_rc = 0 AND lv_sim_col <> 'GREEN'
+                      AND NOT ( lt_tcodes_to_keep IS INITIAL AND lv_sim_noa = 'X' ) )
+                    OR lv_sim_drift = abap_true ) ).
             IF lv_desc_changed = abap_true.
               ls_res-status  = gc_status_ok.
               ls_res-action  = 'SIMULATED'.
               ls_res-message = |Simulation OK: Role menu up-to-date ({ lines( lt_tcodes_to_keep ) } valid TCodes); would update role description.|.
               IF lv_sim_need_prof = abap_true.
                 lv_sim_star = COND #( WHEN p_star = abap_true THEN `fill open auths with '*' and ` ELSE `` ).
-                ls_res-message = |{ ls_res-message } Profile status is { lv_sim_col } (action '{ lv_sim_act }'); would { lv_sim_star }compile Master profile.|.
+                ls_res-message = |{ ls_res-message } Would set Master orgs to { lv_org_lbl }, { lv_sim_star }compile Master profile.|.
               ENDIF.
             ELSEIF lv_sim_need_prof = abap_true.
               ls_res-status  = gc_status_ok.
               ls_res-action  = 'SIMULATED'.
               lv_sim_star = COND #( WHEN p_star = abap_true THEN `fill open auths with '*' and ` ELSE `` ).
-              ls_res-message = |Simulation OK: Role menu matches ({ lines( lt_tcodes_to_keep ) } TCodes), but profile is { lv_sim_col } (action '{ lv_sim_act }'); would { lv_sim_star }compile Master profile.|.
+              IF lv_sim_drift = abap_true.
+                ls_res-message = |Simulation OK: Role menu matches ({ lines( lt_tcodes_to_keep ) } TCodes); would normalize Master orgs to { lv_org_lbl }, { lv_sim_star }compile Master profile.|.
+              ELSE.
+                ls_res-message = |Simulation OK: Role menu matches ({ lines( lt_tcodes_to_keep ) } TCodes), but profile is { lv_sim_col } (action '{ lv_sim_act }'); would { lv_sim_star }compile Master profile.|.
+              ENDIF.
             ELSE.
               ls_res-status  = gc_status_ok.
               ls_res-action  = 'UP-TO-DATE'.
@@ -922,9 +937,12 @@ FORM process_role_generation.
               ENDIF.
             ENDIF.
           ELSE.
+            DATA(lv_sim_upd_olbl) = COND string( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
             ls_res-status  = gc_status_ok.
             ls_res-action  = 'SIMULATED'.
-            ls_res-message = |Simulation OK: Would add { lines( lt_tcodes_to_add ) } [{ lv_str_add }], remove { lines( lt_tcodes_to_del ) } [{ lv_str_del }], keep { lines( lt_tcodes_to_keep ) } TCode(s); existing orgs preserved.|.
+            ls_res-message = |Simulation OK: Would add { lines( lt_tcodes_to_add ) } [{ lv_str_add }], |
+                          && |remove { lines( lt_tcodes_to_del ) } [{ lv_str_del }], |
+                          && |keep { lines( lt_tcodes_to_keep ) } TCode(s); Master orgs -> { lv_sim_upd_olbl }.|.
 
             IF p_adjder = abap_true.
               SELECT agr_name FROM agr_define INTO TABLE @DATA(lt_sim_der)
@@ -974,12 +992,13 @@ FORM process_role_generation.
           ENDIF.
         ELSE.
           ls_res-action  = 'SIMULATED'.
+          DATA(lv_sim_olbl) = COND string( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
           ls_res-message = |Simulation OK: Would create Master role with folder '{ lv_create_desc }' and { lv_valid_cnt } valid TCodes|
                         && COND string(
                              WHEN p_genprf = abap_true AND p_star = abap_true
-                             THEN |; Org levels defaulted to '-1'; Open auths filled with '*'.|
+                             THEN |; Master orgs set to { lv_sim_olbl }; Open auths filled with '*'.|
                              WHEN p_genprf = abap_true
-                             THEN |; Org levels defaulted to '-1'.|
+                             THEN |; Master orgs set to { lv_sim_olbl }.|
                              ELSE | (menu only; auth profile/org levels skipped).| ).
           IF lv_invalid_cnt > 0.
             ls_res-status  = gc_status_warn.
@@ -1112,10 +1131,11 @@ FORM process_role_generation.
                                    THEN gc_status_warn ELSE gc_status_ok ).
           ls_res-action  = 'CREATED'.
           IF lv_gen_err IS INITIAL.
+            DATA(lv_crt_olbl) = COND string( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
             IF p_genprf = abap_true AND p_star = abap_true.
-              ls_res-message = |Master role created. Folder '{ lv_create_desc }' populated with { lv_valid_cnt } valid TCodes; Org levels defaulted to '-1'; Open auths filled with '*'.|.
+              ls_res-message = |Master role created. Folder '{ lv_create_desc }' populated with { lv_valid_cnt } valid TCodes; Master orgs set to { lv_crt_olbl }; Open auths filled with '*'.|.
             ELSEIF p_genprf = abap_true.
-              ls_res-message = |Master role created. Folder '{ lv_create_desc }' populated with { lv_valid_cnt } valid TCodes; Org levels defaulted to '-1'.|.
+              ls_res-message = |Master role created. Folder '{ lv_create_desc }' populated with { lv_valid_cnt } valid TCodes; Master orgs set to { lv_crt_olbl }.|.
             ELSE.
               ls_res-message = |Master role menu created. Folder '{ lv_create_desc }' populated with { lv_valid_cnt } valid TCodes (no auth profile/org levels generated).|.
             ENDIF.
@@ -1307,11 +1327,13 @@ FORM process_role_generation.
               ls_res-message = 'Role exists without menu and no valid TCodes in CSV. No changes applied.'.
             ENDIF.
             IF ls_res-status <> gc_status_err AND p_genprf = abap_true.
-              DATA: lv_ca_col TYPE char10,
-                    lv_ca_msg TYPE char200,
-                    lv_ca_act TYPE char01,
-                    lv_ca_noa TYPE char01.
-              CLEAR: lv_ca_col, lv_ca_msg, lv_ca_act, lv_ca_noa, lv_gen_err.
+              DATA: lv_ca_col   TYPE char10,
+                    lv_ca_msg   TYPE char200,
+                    lv_ca_act   TYPE char01,
+                    lv_ca_noa   TYPE char01,
+                    lv_ca_rc    TYPE sy-subrc,
+                    lv_ca_drift TYPE abap_bool.
+              CLEAR: lv_ca_col, lv_ca_msg, lv_ca_act, lv_ca_noa, lv_ca_drift, lv_gen_err.
               CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
                 EXPORTING
                   activity_group        = ls_role-agr_name
@@ -1322,8 +1344,11 @@ FORM process_role_generation.
                   no_authorization_data = lv_ca_noa
                 EXCEPTIONS
                   OTHERS                = 1.
-              IF lv_ca_col <> 'GREEN' AND lv_ca_noa <> 'X'.
-                DATA(lv_ca_reb) = xsdbool( lv_ca_act = 'M' OR lv_ca_act = 'N' OR lv_ca_col = 'RED' ).
+              lv_ca_rc = sy-subrc.
+              PERFORM check_master_org_drift USING ls_role-agr_name CHANGING lv_ca_drift.
+              IF ( lv_ca_rc = 0 AND lv_ca_col <> 'GREEN' AND lv_ca_noa <> 'X' )
+                 OR ( lv_ca_drift = abap_true AND lv_ca_noa <> 'X' ).
+                DATA(lv_ca_reb) = xsdbool( lv_ca_rc = 0 AND ( lv_ca_act = 'M' OR lv_ca_act = 'N' OR lv_ca_col = 'RED' ) ).
                 PERFORM generate_master_role_profile USING ls_role-agr_name lv_ca_reb abap_true CHANGING lv_gen_err.
                 CLEAR: lv_adj_err_cnt, lv_der_cnt_skp, lv_adj_roles, lv_adj_sum.
                 IF p_adjder = abap_true AND lv_gen_err IS INITIAL.
@@ -1477,7 +1502,8 @@ FORM process_role_generation.
                                        THEN gc_status_warn ELSE gc_status_ok ).
               ls_res-action  = 'UPDATED'.
               IF lv_gen_err IS INITIAL.
-                ls_res-message = |Role had no menu. Created menu folder '{ lv_create_desc }' with { lv_valid_cnt } valid TCodes; unmaintained org levels defaulted to '-1'.|.
+                DATA(lv_ca_olbl) = COND string( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
+                ls_res-message = |Role had no menu. Created menu folder '{ lv_create_desc }' with { lv_valid_cnt } valid TCodes; Master orgs set to { lv_ca_olbl }.|.
               ELSE.
                 ls_res-message = |Role had no menu. Created menu folder '{ lv_create_desc }' with { lv_valid_cnt } valid TCodes. Profile/Org warning: { lv_gen_err }|.
               ENDIF.
@@ -1544,11 +1570,13 @@ FORM process_role_generation.
               ls_res-message = |Role menu up-to-date. All { lines( lt_tcodes_to_keep ) } valid TCodes already match exactly. No changes needed.|.
             ENDIF.
             IF ls_res-status <> gc_status_err AND p_genprf = abap_true.
-              DATA: lv_cb_col TYPE char10,
-                    lv_cb_msg TYPE char200,
-                    lv_cb_act TYPE char01,
-                    lv_cb_noa TYPE char01.
-              CLEAR: lv_cb_col, lv_cb_msg, lv_cb_act, lv_cb_noa, lv_gen_err.
+              DATA: lv_cb_col   TYPE char10,
+                    lv_cb_msg   TYPE char200,
+                    lv_cb_act   TYPE char01,
+                    lv_cb_noa   TYPE char01,
+                    lv_cb_rc    TYPE sy-subrc,
+                    lv_cb_drift TYPE abap_bool.
+              CLEAR: lv_cb_col, lv_cb_msg, lv_cb_act, lv_cb_noa, lv_cb_drift, lv_gen_err.
               CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
                 EXPORTING
                   activity_group        = ls_role-agr_name
@@ -1559,10 +1587,12 @@ FORM process_role_generation.
                   no_authorization_data = lv_cb_noa
                 EXCEPTIONS
                   OTHERS                = 1.
-              IF lv_cb_col <> 'GREEN'
+              lv_cb_rc = sy-subrc.
+              PERFORM check_master_org_drift USING ls_role-agr_name CHANGING lv_cb_drift.
+              IF ( ( lv_cb_rc = 0 AND lv_cb_col <> 'GREEN' ) OR lv_cb_drift = abap_true )
                  AND NOT ( lt_tcodes_to_keep IS INITIAL AND lv_cb_noa = 'X' ).
-                DATA(lv_cb_reb) = xsdbool( lv_cb_act = 'M' OR lv_cb_act = 'N'
-                                           OR lv_cb_noa = 'X' OR lv_cb_col = 'RED' ).
+                DATA(lv_cb_reb) = xsdbool( lv_cb_rc = 0 AND ( lv_cb_act = 'M' OR lv_cb_act = 'N'
+                                                              OR lv_cb_noa = 'X' OR lv_cb_col = 'RED' ) ).
                 PERFORM generate_master_role_profile USING ls_role-agr_name lv_cb_reb abap_true CHANGING lv_gen_err.
                 CLEAR: lv_adj_err_cnt, lv_der_cnt_skp, lv_adj_roles, lv_adj_sum.
                 IF p_adjder = abap_true AND lv_gen_err IS INITIAL.
@@ -1786,7 +1816,8 @@ FORM process_role_generation.
                                        THEN gc_status_warn ELSE gc_status_ok ).
               ls_res-action  = 'UPDATED'.
               IF lv_gen_err IS INITIAL.
-                ls_res-message = |Synchronized menu: Added { lines( lt_tcodes_to_add ) } [{ lv_str_add }], Removed { lines( lt_tcodes_to_del ) } [{ lv_str_del }], Kept { lines( lt_tcodes_to_keep ) }; existing orgs preserved & unmaintained set to '-1'.|.
+                DATA(lv_cb_olbl) = COND string( WHEN p_orgdef = abap_true THEN `'-1'` ELSE `'*'` ).
+                ls_res-message = |Synchronized menu: Added { lines( lt_tcodes_to_add ) } [{ lv_str_add }], Removed { lines( lt_tcodes_to_del ) } [{ lv_str_del }], Kept { lines( lt_tcodes_to_keep ) }; Master orgs set to { lv_cb_olbl }.|.
               ELSE.
                 ls_res-message = |Synchronized menu: Added { lines( lt_tcodes_to_add ) } [{ lv_str_add }], Removed { lines( lt_tcodes_to_del ) } [{ lv_str_del }], Kept { lines( lt_tcodes_to_keep ) }. Profile/Org warning: { lv_gen_err }|.
               ENDIF.
@@ -1844,19 +1875,71 @@ FORM format_bapi_message USING    it_bapiret TYPE bapiret2_t
 ENDFORM.
 
 *&---------------------------------------------------------------------*
+*& Form check_master_org_drift
+*&---------------------------------------------------------------------*
+FORM check_master_org_drift USING    iv_agr_name TYPE agr_name
+                            CHANGING ev_drift    TYPE abap_bool.
+  DATA: lt_1252_d TYPE STANDARD TABLE OF agr_1252,
+        lt_1251_v TYPE STANDARD TABLE OF agval,
+        lv_tgt    TYPE agval.
+
+  ev_drift = abap_false.
+  lv_tgt   = COND agval( WHEN p_orgdef = abap_true THEN '-1' ELSE '*' ).
+
+  SELECT varbl, low, high FROM agr_1252 INTO CORRESPONDING FIELDS OF TABLE @lt_1252_d
+    WHERE agr_name = @iv_agr_name.
+
+  LOOP AT lt_1252_d INTO DATA(ls_d).
+    IF p_orgdef = abap_false
+       AND ( ls_d-varbl = '$RFC_SYSID' OR ls_d-varbl = '$RFC_CLIENT' OR ls_d-varbl = '$RFC_USER' ).
+      CONTINUE.
+    ENDIF.
+    IF ls_d-low <> lv_tgt OR ls_d-high IS NOT INITIAL.
+      ev_drift = abap_true.
+      RETURN.
+    ENDIF.
+  ENDLOOP.
+
+  SELECT DISTINCT f~low FROM agr_1251 AS f
+    INNER JOIN agr_1250 AS h
+      ON  h~agr_name = f~agr_name
+      AND h~object   = f~object
+      AND h~auth     = f~auth
+    INTO TABLE @lt_1251_v
+    WHERE f~agr_name = @iv_agr_name AND f~low LIKE '$%'
+      AND f~deleted  = @space AND f~copied <> 'I'
+      AND h~deleted  = @space AND h~copied <> 'I'.
+  LOOP AT lt_1251_v INTO DATA(lv_v).
+    IF line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = lv_v ] ).
+      READ TABLE lt_1252_d WITH KEY varbl = lv_v TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        ev_drift = abap_true.
+        RETURN.
+      ENDIF.
+    ENDIF.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
 *& Form set_org_levels_default
 *&---------------------------------------------------------------------*
-* Sets unmaintained Organizational Levels for Master Roles to '-1'
-* Preserves already-maintained AGR_1252 values when iv_preserve_maint = 'X'.
+* Sets Master Role AGR_1252 org levels per p_orgdef:
+*   p_orgdef = 'X' -> '-1' for all Master org levels (standard Master hygiene)
+*   p_orgdef = ' ' -> '*' for all non-RFC Master org levels (with S_USER_VAL check)
 *&---------------------------------------------------------------------*
 FORM set_org_levels_default USING    iv_agr_name       TYPE agr_name
                                      iv_already_enq    TYPE abap_bool
                                      iv_preserve_maint TYPE abap_bool
                             CHANGING ev_err            TYPE string.
   DATA: lt_org_levels TYPE TABLE OF pt1252,
-        lv_org_mod    TYPE abap_bool.
+        lt_norm_orgs  TYPE TABLE OF pt1252,
+        lt_seen_vars  TYPE HASHED TABLE OF agval WITH UNIQUE KEY table_line,
+        lv_org_mod    TYPE abap_bool,
+        lv_target_val TYPE agval,
+        lv_org_fld    TYPE xuvariable.
 
-  CLEAR: lt_org_levels, lv_org_mod, ev_err.
+  CLEAR: lt_org_levels, lt_norm_orgs, lt_seen_vars, lv_org_mod, ev_err.
+  lv_target_val = COND agval( WHEN p_orgdef = abap_true THEN '-1' ELSE '*' ).
 
   IF iv_already_enq = abap_false.
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
@@ -1893,54 +1976,7 @@ FORM set_org_levels_default USING    iv_agr_name       TYPE agr_name
     RETURN.
   ENDIF.
 
-  IF sy-subrc = 0 AND lt_org_levels IS NOT INITIAL.
-    IF iv_preserve_maint = abap_true.
-      DATA: lt_maint_vars1 TYPE HASHED TABLE OF agval WITH UNIQUE KEY table_line,
-            lt_norm_orgs1  TYPE TABLE OF pt1252,
-            lt_seen_unm1   TYPE HASHED TABLE OF agval WITH UNIQUE KEY table_line.
-      CLEAR: lt_maint_vars1, lt_norm_orgs1, lt_seen_unm1.
-      LOOP AT lt_org_levels INTO DATA(ls_mv1)
-        WHERE ( low IS NOT INITIAL AND low <> '-1' AND low <> '$' )
-           OR high IS NOT INITIAL.
-        INSERT ls_mv1-varbl INTO TABLE lt_maint_vars1.
-      ENDLOOP.
-      LOOP AT lt_org_levels INTO DATA(ls_o1).
-        IF line_exists( lt_maint_vars1[ table_line = ls_o1-varbl ] ).
-          IF ( ls_o1-low IS INITIAL OR ls_o1-low = space OR ls_o1-low = '-1' OR ls_o1-low = '$' )
-             AND ls_o1-high IS INITIAL.
-            lv_org_mod = abap_true.
-            CONTINUE.
-          ENDIF.
-          APPEND ls_o1 TO lt_norm_orgs1.
-        ELSE.
-          IF line_exists( lt_seen_unm1[ table_line = ls_o1-varbl ] ).
-            lv_org_mod = abap_true.
-            CONTINUE.
-          ENDIF.
-          INSERT ls_o1-varbl INTO TABLE lt_seen_unm1.
-          IF ls_o1-low <> '-1' OR ls_o1-high IS NOT INITIAL.
-            ls_o1-low  = '-1'.
-            ls_o1-high = space.
-            lv_org_mod = abap_true.
-          ENDIF.
-          APPEND ls_o1 TO lt_norm_orgs1.
-        ENDIF.
-      ENDLOOP.
-      IF lv_org_mod = abap_true.
-        lt_org_levels = lt_norm_orgs1.
-      ENDIF.
-    ELSE.
-      LOOP AT lt_org_levels ASSIGNING FIELD-SYMBOL(<ls_org>).
-        IF <ls_org>-low <> '-1' OR <ls_org>-high IS NOT INITIAL.
-          <ls_org>-low  = '-1'.
-          <ls_org>-high = space.
-          lv_org_mod    = abap_true.
-        ENDIF.
-      ENDLOOP.
-    ENDIF.
-  ENDIF.
-
-  " Unconditionally union any active $VARBL from AGR_1251 missing in AGR_1252
+  " Collect all active $VARBL from AGR_1251 missing in AGR_1252
   DATA: lt_auth_vars TYPE TABLE OF agval.
   SELECT DISTINCT f~low FROM agr_1251 AS f
     INNER JOIN agr_1250 AS h
@@ -1955,13 +1991,51 @@ FORM set_org_levels_default USING    iv_agr_name       TYPE agr_name
     IF line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = lv_var ] ).
       READ TABLE lt_org_levels WITH KEY varbl = lv_var TRANSPORTING NO FIELDS.
       IF sy-subrc <> 0.
-        APPEND VALUE pt1252( varbl = lv_var low = '-1' high = space ) TO lt_org_levels.
+        APPEND VALUE pt1252( varbl = lv_var low = space high = space ) TO lt_org_levels.
         lv_org_mod = abap_true.
       ENDIF.
     ENDIF.
   ENDLOOP.
 
-  IF lv_org_mod = abap_true AND lt_org_levels IS NOT INITIAL.
+  " Normalize every Master org variable according to p_orgdef ('-1' when checked, '*' when unchecked)
+  LOOP AT lt_org_levels INTO DATA(ls_org).
+    IF line_exists( lt_seen_vars[ table_line = ls_org-varbl ] ).
+      lv_org_mod = abap_true.
+      CONTINUE.
+    ENDIF.
+    INSERT ls_org-varbl INTO TABLE lt_seen_vars.
+
+    DATA(lv_eff_val) = lv_target_val.
+    IF p_orgdef = abap_false.
+      IF ls_org-varbl = '$RFC_SYSID' OR ls_org-varbl = '$RFC_CLIENT' OR ls_org-varbl = '$RFC_USER'.
+        lv_eff_val = space.
+      ELSE.
+        READ TABLE gt_usorg_map INTO DATA(ls_um_m) WITH TABLE KEY by_varbl COMPONENTS varbl = ls_org-varbl.
+        lv_org_fld = COND xuvariable(
+          WHEN sy-subrc = 0 THEN ls_um_m-field
+          WHEN strlen( ls_org-varbl ) > 1 AND ls_org-varbl(1) = '$' THEN ls_org-varbl+1
+          ELSE ls_org-varbl ).
+        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+          ID 'OBJECT'     FIELD '$ORGVALUE$'
+          ID 'AUTH_FIELD' FIELD lv_org_fld
+          ID 'AUTH_VALUE' FIELD '*'.
+        IF sy-subrc <> 0.
+          ev_err = |No S_USER_VAL '*' for $ORGVALUE$/{ lv_org_fld } ({ ls_org-varbl }).|.
+          EXIT.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+    IF ls_org-low <> lv_eff_val OR ls_org-high IS NOT INITIAL.
+      ls_org-low  = lv_eff_val.
+      ls_org-high = space.
+      lv_org_mod  = abap_true.
+    ENDIF.
+    APPEND ls_org TO lt_norm_orgs.
+  ENDLOOP.
+
+  IF ev_err IS INITIAL AND lv_org_mod = abap_true AND lt_norm_orgs IS NOT INITIAL.
+    lt_org_levels = lt_norm_orgs.
     SORT lt_org_levels BY varbl low high.
     DELETE ADJACENT DUPLICATES FROM lt_org_levels COMPARING varbl low high.
 
@@ -1987,14 +2061,12 @@ FORM set_org_levels_default USING    iv_agr_name       TYPE agr_name
     ENDIF.
 
     IF ev_err IS INITIAL.
-      IF iv_already_enq = abap_false.
-        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-          EXPORTING
-            activity_group = iv_agr_name
-            no_commit      = 'X'
-          EXCEPTIONS
-            OTHERS         = 0.
-      ENDIF.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_agr_name
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ELSE.
       ROLLBACK WORK.
@@ -2055,9 +2127,11 @@ FORM generate_master_role_profile USING    iv_agr_name     TYPE agr_name
         error_message                 = 9
         OTHERS                        = 10.
     lv_rc = sy-subrc.
-    PERFORM format_bapi_message USING lt_bapi CHANGING lv_sub_err.
+    IF lv_rc <> 1.
+      PERFORM format_bapi_message USING lt_bapi CHANGING lv_sub_err.
+    ENDIF.
     IF lv_rc <> 0 AND lv_rc <> 1 AND lv_sub_err IS INITIAL.
-      IF sy-msgid IS NOT INITIAL.
+      IF lv_rc = 9 AND sy-msgid IS NOT INITIAL.
         MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
           WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_sub_err.
       ENDIF.
@@ -2132,7 +2206,7 @@ FORM generate_master_role_profile USING    iv_agr_name     TYPE agr_name
   lv_rc = sy-subrc.
   PERFORM format_bapi_message USING lt_bapi CHANGING lv_sub_err.
   IF lv_rc <> 0 AND lv_sub_err IS INITIAL.
-    IF sy-msgid IS NOT INITIAL.
+    IF lv_rc = 9 AND sy-msgid IS NOT INITIAL.
       MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
         WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_sub_err.
     ENDIF.
@@ -2179,7 +2253,6 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
   DATA: lt_derived_roles   TYPE STANDARD TABLE OF agr_name,
         lt_child_bapi      TYPE bapiret2_t,
         lt_orig_orgs       TYPE TABLE OF agr_1252,
-        lt_orig_pt1252     TYPE TABLE OF pt1252,
         lt_cur_child_orgs  TYPE TABLE OF pt1252,
         lt_dist_vars       TYPE STANDARD TABLE OF agval,
         lt_child_vars      TYPE STANDARD TABLE OF agval,
@@ -2198,7 +2271,6 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
         lv_ch_bind_err     TYPE string,
         lv_ch_gen_err      TYPE string,
         lv_ch_gen_rc       TYPE sy-subrc,
-        lv_ch_star_ok      TYPE abap_bool,
         lv_ch_org_auth_err TYPE string.
 
   CLEAR: cv_der_roles, cv_der_summary, cv_err_cnt, lv_succ_cnt, lv_err_cnt,
@@ -2247,7 +2319,7 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
       CONTINUE.
     ENDIF.
 
-    CLEAR: lt_orig_orgs, lt_orig_pt1252.
+    CLEAR lt_orig_orgs.
     SELECT * FROM agr_1252 INTO TABLE @lt_orig_orgs
       WHERE agr_name = @lv_child_agr
       ORDER BY counter.
@@ -2316,14 +2388,15 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
       EXCEPTIONS
         OTHERS         = 1.
     IF sy-subrc <> 0.
+      DATA(lv_enq_post_rc) = sy-subrc.
       CLEAR lv_ch_msg.
       PERFORM compensate_restore_child_orgs USING lv_child_agr abap_false lt_orig_orgs
                                             CHANGING lv_ch_msg.
       lv_err_cnt = lv_err_cnt + 1.
       IF strlen( lv_err_details ) < 180.
         DATA(lv_enq_post_msg) = COND string(
-          WHEN lv_ch_msg IS NOT INITIAL THEN |post-der enqueue rc={ sy-subrc }; { lv_ch_msg }|
-          ELSE |post-der enqueue rc={ sy-subrc }| ).
+          WHEN lv_ch_msg IS NOT INITIAL THEN |post-der enqueue rc={ lv_enq_post_rc }; { lv_ch_msg }|
+          ELSE |post-der enqueue rc={ lv_enq_post_rc }| ).
         lv_err_details = COND #( WHEN lv_err_details IS INITIAL
                                  THEN |{ lv_child_agr } ({ lv_enq_post_msg })|
                                  ELSE |{ lv_err_details }; { lv_child_agr } ({ lv_enq_post_msg })| ).
@@ -2413,7 +2486,7 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
     DELETE ADJACENT DUPLICATES FROM lt_dist_vars.
     DELETE lt_dist_vars WHERE table_line IS INITIAL.
 
-    CLEAR: lv_ch_org_auth_err, lt_orig_pt1252.
+    CLEAR lv_ch_org_auth_err.
     LOOP AT lt_dist_vars INTO DATA(lv_cvar).
       DATA(lv_found_orig) = abap_false.
       LOOP AT lt_orig_orgs INTO DATA(ls_orig)
@@ -2433,16 +2506,16 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
           IF lv_cvar = '$RFC_SYSID' OR lv_cvar = '$RFC_CLIENT' OR lv_cvar = '$RFC_USER'.
             APPEND VALUE pt1252( varbl = lv_cvar low = space high = space ) TO lt_final_child_org.
           ELSE.
-            lv_ch_star_ok = abap_true.
+            READ TABLE gt_usorg_map INTO DATA(ls_um_ch) WITH TABLE KEY by_varbl COMPONENTS varbl = lv_cvar.
             DATA(lv_ch_org_fld) = COND xuvariable(
-              WHEN strlen( lv_cvar ) > 1 AND lv_cvar(1) = '$'
-              THEN lv_cvar+1 ELSE lv_cvar ).
+              WHEN sy-subrc = 0 THEN ls_um_ch-field
+              WHEN strlen( lv_cvar ) > 1 AND lv_cvar(1) = '$' THEN lv_cvar+1
+              ELSE lv_cvar ).
             AUTHORITY-CHECK OBJECT 'S_USER_VAL'
               ID 'OBJECT'     FIELD '$ORGVALUE$'
               ID 'AUTH_FIELD' FIELD lv_ch_org_fld
               ID 'AUTH_VALUE' FIELD '*'.
             IF sy-subrc <> 0.
-              lv_ch_star_ok      = abap_false.
               lv_ch_org_auth_err = |No S_USER_VAL '*' for $ORGVALUE$/{ lv_ch_org_fld } ({ lv_cvar })|.
               EXIT.
             ENDIF.
@@ -2552,12 +2625,13 @@ FORM adjust_derived_roles USING    iv_master_agr  TYPE agr_name
         OTHERS         = 0.
 
     " 5. Regenerate derived role runtime profile if requested
+    " Step 4 already filled permitted unmaintained orgs explicitly while exempting $RFC_*
     IF p_genprf = abap_true.
       CLEAR lt_child_bapi.
       CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
         EXPORTING
           activity_group        = lv_child_agr
-          fill_orgs_with_star   = p_star
+          fill_orgs_with_star   = space
           fill_fields_with_star = p_star
           no_dialog             = 'X'
           rebuild_auth_data     = space
@@ -3084,6 +3158,12 @@ FORM restore_1251_org_bindings USING    iv_agr_name    TYPE agr_name
         ENDIF.
       ENDIF.
       IF ev_err IS INITIAL.
+        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+          EXPORTING
+            activity_group = iv_agr_name
+            no_commit      = 'X'
+          EXCEPTIONS
+            OTHERS         = 0.
         COMMIT WORK AND WAIT.
       ELSE.
         ROLLBACK WORK.

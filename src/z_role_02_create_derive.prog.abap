@@ -60,7 +60,8 @@ CONSTANTS: gc_status_ok   TYPE char12 VALUE '@08@ [OK]',
 DATA: gt_raw_rows        TYPE STANDARD TABLE OF ty_raw_row,
       gt_derive_roles    TYPE STANDARD TABLE OF ty_derive_entry,
       gt_results         TYPE STANDARD TABLE OF ty_alv_result,
-      gt_usorg_map       TYPE SORTED TABLE OF usorg WITH NON-UNIQUE KEY field,
+      gt_usorg_map       TYPE SORTED TABLE OF usorg WITH NON-UNIQUE KEY field
+                         WITH NON-UNIQUE SORTED KEY by_varbl COMPONENTS varbl,
       gt_oversized_roles TYPE STANDARD TABLE OF ty_oversized_role.
 
 *----------------------------------------------------------------------*
@@ -460,10 +461,19 @@ FORM aggregate_input_data.
     lv_m_role = lv_m_raw.
     lv_d_role = lv_d_raw.
 
-    " Prevent duplicate derived roles in same upload batch
-    READ TABLE gt_derive_roles WITH KEY derived_role = lv_d_role
-      TRANSPORTING NO FIELDS.
+    " Prevent duplicate derived roles in same upload batch; warn if mapped to a different Master Role
+    READ TABLE gt_derive_roles INTO DATA(ls_dup_drv) WITH KEY derived_role = lv_d_role.
     IF sy-subrc = 0.
+      IF ls_dup_drv-master_role <> lv_m_role.
+        APPEND VALUE ty_alv_result(
+          status       = gc_status_warn
+          action       = 'SKIPPED'
+          derived_role = lv_d_role
+          derived_desc = lv_d_desc
+          master_role  = lv_m_role
+          message      = |Duplicate derived role in CSV with conflicting Master '{ lv_m_role }' (kept first entry '{ ls_dup_drv-master_role }').|
+        ) TO gt_results.
+      ENDIF.
       CONTINUE.
     ENDIF.
 
@@ -843,146 +853,17 @@ FORM process_role_derivation.
         ROLLBACK WORK.
         CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
 
-        DATA: lv_rev_note    TYPE string,
-              lv_rev_comp    TYPE string,
-              lv_db_par      TYPE agr_name,
-              lt_rev_del_ret TYPE STANDARD TABLE OF bapiret2,
-              lv_rev_del_rc  TYPE sy-subrc,
-              lv_rev_del_err TYPE abap_bool,
-              lv_rev_del_msg TYPE string,
-              lt_rev_ret     TYPE STANDARD TABLE OF bapiret2,
-              lv_rev_ok      TYPE char01,
-              lv_rev_adj_ok  TYPE char01,
-              lv_rev_rc      TYPE sy-subrc,
-              lv_rev_err     TYPE abap_bool,
-              lv_rev_msg     TYPE string.
-        CLEAR: lv_rev_note, lv_rev_comp, lv_db_par, lt_rev_del_ret, lv_rev_del_rc,
-               lv_rev_del_err, lv_rev_del_msg, lt_rev_ret, lv_rev_ok, lv_rev_adj_ok,
-               lv_rev_rc, lv_rev_err, lv_rev_msg.
+        DATA: lv_rev_note TYPE string,
+              lv_rev_comp TYPE string.
+        CLEAR: lv_rev_note, lv_rev_comp.
 
-        SELECT SINGLE parent_agr FROM agr_define INTO @lv_db_par
-          WHERE agr_name = @ls_drv-derived_role.
-
-        " Revert via DELETE_DERIVATION -> CREATE_DERIVATION when CREATE_DERIVATION committed PARENT_AGR
-        IF lv_reparented = abap_true AND lv_curr_par IS NOT INITIAL.
-          IF lv_db_par IS NOT INITIAL AND lv_db_par <> lv_curr_par.
-            CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'
-              EXPORTING
-                role          = ls_drv-derived_role
-                no_dialog     = 'X'
-              TABLES
-                return        = lt_rev_del_ret
-              EXCEPTIONS
-                error_message = 98
-                OTHERS        = 99.
-            lv_rev_del_rc  = sy-subrc.
-            lv_rev_del_err = xsdbool( lv_rev_del_rc <> 0 ).
-            LOOP AT lt_rev_del_ret INTO DATA(ls_rdel_chk) WHERE type CA 'EAX'.
-              lv_rev_del_err = abap_true.
-              EXIT.
-            ENDLOOP.
-            IF lv_rev_del_err = abap_true.
-              ROLLBACK WORK.
-              CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-              PERFORM format_bapi_message USING lt_rev_del_ret CHANGING lv_rev_del_msg.
-              lv_rev_note = | CRITICAL: Rollback delete derivation from '{ lv_db_par }' failed (rc={ lv_rev_del_rc }): { lv_rev_del_msg }|.
-            ELSE.
-              COMMIT WORK AND WAIT.
-            ENDIF.
-          ENDIF.
-
-          IF lv_rev_del_err = abap_false.
-            CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
-              EXPORTING
-                role            = ls_drv-derived_role
-                parent_role     = lv_curr_par
-                adjust_auths    = 'X'
-                profile_gen     = space
-                no_dialog       = 'X'
-              IMPORTING
-                derivation_ok   = lv_rev_ok
-                adjust_auths_ok = lv_rev_adj_ok
-              TABLES
-                return          = lt_rev_ret
-              EXCEPTIONS
-                error_message   = 98
-                OTHERS          = 99.
-            lv_rev_rc  = sy-subrc.
-            lv_rev_err = xsdbool( lv_rev_rc <> 0 OR lv_rev_ok <> 'Y' OR lv_rev_adj_ok <> 'Y' ).
-            LOOP AT lt_rev_ret INTO DATA(ls_rev_chk) WHERE type CA 'EAX'.
-              lv_rev_err = abap_true.
-              EXIT.
-            ENDLOOP.
-            IF lv_rev_err = abap_true.
-              ROLLBACK WORK.
-              CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-              CLEAR: lt_rev_ret, lv_rev_ok.
-              CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
-                EXPORTING
-                  role          = ls_drv-derived_role
-                  parent_role   = lv_curr_par
-                  adjust_auths  = space
-                  profile_gen   = space
-                  no_dialog     = 'X'
-                IMPORTING
-                  derivation_ok = lv_rev_ok
-                TABLES
-                  return        = lt_rev_ret
-                EXCEPTIONS
-                  error_message = 98
-                  OTHERS        = 99.
-              lv_rev_rc  = sy-subrc.
-              lv_rev_err = xsdbool( lv_rev_rc <> 0 OR lv_rev_ok <> 'Y' ).
-              LOOP AT lt_rev_ret INTO ls_rev_chk WHERE type CA 'EAX'.
-                lv_rev_err = abap_true.
-                EXIT.
-              ENDLOOP.
-            ENDIF.
-            IF lv_rev_err = abap_true.
-              ROLLBACK WORK.
-              CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-              PERFORM format_bapi_message USING lt_rev_ret CHANGING lv_rev_msg.
-              lv_rev_note = | CRITICAL: Rollback to '{ lv_curr_par }' failed (rc={ lv_rev_rc }, ok={ lv_rev_ok }): { lv_rev_msg }|.
-            ELSE.
-              COMMIT WORK AND WAIT.
-              PERFORM compensate_restore_child_orgs USING ls_drv-derived_role abap_false lt_orig_child_orgs
-                                                    CHANGING lv_rev_comp.
-              lv_rev_note = | Reverted parent link back to '{ lv_curr_par }'.|.
-              IF lv_rev_comp IS NOT INITIAL.
-                lv_rev_note = |{ lv_rev_note } { lv_rev_comp }|.
-              ENDIF.
-            ENDIF.
-          ENDIF.
-        ELSEIF lv_curr_par IS INITIAL AND lv_db_par = ls_drv-master_role.
-          CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'
-            EXPORTING
-              role          = ls_drv-derived_role
-              no_dialog     = 'X'
-            TABLES
-              return        = lt_rev_del_ret
-            EXCEPTIONS
-              error_message = 98
-              OTHERS        = 99.
-          lv_rev_del_rc  = sy-subrc.
-          lv_rev_del_err = xsdbool( lv_rev_del_rc <> 0 ).
-          LOOP AT lt_rev_del_ret INTO ls_rdel_chk WHERE type CA 'EAX'.
-            lv_rev_del_err = abap_true.
-            EXIT.
-          ENDLOOP.
-          IF lv_rev_del_err = abap_true.
-            ROLLBACK WORK.
-            CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-            PERFORM format_bapi_message USING lt_rev_del_ret CHANGING lv_rev_del_msg.
-            lv_rev_note = | Partial link to '{ ls_drv-master_role }' remained (cleanup failed rc={ lv_rev_del_rc }: { lv_rev_del_msg }).|.
-          ELSE.
-            COMMIT WORK AND WAIT.
-            PERFORM compensate_restore_child_orgs USING ls_drv-derived_role abap_false lt_orig_child_orgs
-                                                  CHANGING lv_rev_comp.
-            lv_rev_note = | Detached partial derivation link from '{ ls_drv-master_role }'.|.
-            IF lv_rev_comp IS NOT INITIAL.
-              lv_rev_note = |{ lv_rev_note } { lv_rev_comp }|.
-            ENDIF.
-          ENDIF.
+        IF ( lv_reparented = abap_true AND lv_curr_par IS NOT INITIAL )
+           OR lv_curr_par IS INITIAL.
+          PERFORM revert_derived_parent USING    ls_drv-derived_role
+                                                 lv_curr_par
+                                                 ls_drv-master_role
+                                                 lt_orig_child_orgs
+                                        CHANGING lv_rev_note.
         ELSE.
           PERFORM compensate_restore_child_orgs USING ls_drv-derived_role abap_false lt_orig_child_orgs
                                                 CHANGING lv_rev_comp.
@@ -1002,17 +883,27 @@ FORM process_role_derivation.
         ENDIF.
       ELSE.
         COMMIT WORK AND WAIT.
-        " 4. Reconcile & restore ALL multi-value Org Levels + clean AGR_1251 BEFORE description & profile gen
+        " 4. Reconcile & restore ALL multi-value Org Levels + clean AGR_1251 ONLY when p_adjust = 'X'
         DATA: lv_org_err TYPE string.
         CLEAR lv_org_err.
-        PERFORM restore_and_sync_org_levels USING ls_drv-derived_role ls_drv-master_role lt_orig_child_orgs
-                                            CHANGING lv_org_err.
+        IF p_adjust = abap_true.
+          PERFORM restore_and_sync_org_levels USING ls_drv-derived_role ls_drv-master_role lt_orig_child_orgs
+                                              CHANGING lv_org_err.
+        ENDIF.
         IF lv_org_err IS NOT INITIAL.
+          CLEAR lv_rev_note.
+          IF lv_reparented = abap_true OR lv_curr_par IS INITIAL.
+            PERFORM revert_derived_parent USING    ls_drv-derived_role
+                                                   lv_curr_par
+                                                   ls_drv-master_role
+                                                   lt_orig_child_orgs
+                                          CHANGING lv_rev_note.
+          ENDIF.
           SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
             WHERE agr_name = ls_drv-derived_role.
           ls_res-status  = gc_status_err.
           ls_res-action  = 'ERROR'.
-          ls_res-message = lv_org_err.
+          ls_res-message = |{ lv_org_err }{ lv_rev_note }|.
           APPEND ls_res TO gt_results.
           CONTINUE.
         ENDIF.
@@ -1191,7 +1082,7 @@ FORM process_role_derivation.
           IF p_genprf = abap_true.
             ls_res-message = |{ ls_res-message } Profile generated.|.
           ENDIF.
-          IF p_orgdef = abap_true.
+          IF p_adjust = abap_true AND p_orgdef = abap_true.
             ls_res-message = |{ ls_res-message } Org levels defaulted to '-1'.|.
           ELSEIF p_star = abap_true AND p_genprf = abap_true.
             ls_res-message = |{ ls_res-message } Open auths/unmaintained orgs filled with '*'.|.
@@ -1303,7 +1194,9 @@ FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
         lv_fill_org_star TYPE abap_bool.
 
   CLEAR: ev_gen_subrc, ev_gen_err, lt_bapiret.
-  lv_fill_org_star = COND #( WHEN p_star = abap_true AND p_orgdef = abap_false
+  " When p_adjust = 'X', restore_and_sync_org_levels already filled permitted orgs explicitly
+  " while exempting $RFC_SYSID/$RFC_CLIENT/$RFC_USER; do not override that guard here.
+  lv_fill_org_star = COND #( WHEN p_adjust = abap_false AND p_star = abap_true AND p_orgdef = abap_false
                              THEN abap_true ELSE abap_false ).
 
   CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
@@ -1330,7 +1223,7 @@ FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
   ev_gen_subrc = sy-subrc.
   PERFORM format_bapi_message USING lt_bapiret CHANGING ev_gen_err.
   IF ev_gen_subrc <> 0 AND ev_gen_err IS INITIAL.
-    IF sy-msgid IS NOT INITIAL.
+    IF ev_gen_subrc = 9 AND sy-msgid IS NOT INITIAL.
       MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
         WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_gen_err.
     ENDIF.
@@ -1371,8 +1264,7 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
         lt_role_vars    TYPE STANDARD TABLE OF agval,
         lt_mast_vars    TYPE STANDARD TABLE OF agval,
         lt_final_orgs   TYPE STANDARD TABLE OF pt1252,
-        lv_comp_note    TYPE string,
-        lv_star_auth_ok TYPE abap_bool.
+        lv_comp_note    TYPE string.
 
   CLEAR: lt_cur_orgs, lt_dist_vars, lt_role_vars, lt_mast_vars,
          lt_final_orgs, lv_comp_note, ev_err.
@@ -1385,9 +1277,10 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     EXCEPTIONS
       OTHERS         = 1.
   IF sy-subrc <> 0.
+    DATA(lv_enq_sync_rc) = sy-subrc.
     PERFORM compensate_restore_child_orgs USING iv_role abap_false it_orig_orgs
                                           CHANGING lv_comp_note.
-    ev_err = |Role '{ iv_role }' is locked or cannot be enqueued for org sync (rc={ sy-subrc }). { lv_comp_note }|.
+    ev_err = |Role '{ iv_role }' is locked or cannot be enqueued for org sync (rc={ lv_enq_sync_rc }). { lv_comp_note }|.
     RETURN.
   ENDIF.
 
@@ -1438,8 +1331,7 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
   ENDIF.
 
   LOOP AT lt_cur_orgs INTO DATA(ls_cv).
-    READ TABLE gt_usorg_map TRANSPORTING NO FIELDS WITH KEY varbl = ls_cv-varbl.
-    IF sy-subrc = 0.
+    IF line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = ls_cv-varbl ] ).
       APPEND ls_cv-varbl TO lt_dist_vars.
     ENDIF.
   ENDLOOP.
@@ -1454,8 +1346,7 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
       AND f~deleted  = @space AND f~copied <> 'I'
       AND h~deleted  = @space AND h~copied <> 'I'.
   LOOP AT lt_role_vars INTO DATA(lv_rv).
-    READ TABLE gt_usorg_map TRANSPORTING NO FIELDS WITH KEY varbl = lv_rv.
-    IF sy-subrc = 0.
+    IF line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = lv_rv ] ).
       APPEND lv_rv TO lt_dist_vars.
     ENDIF.
   ENDLOOP.
@@ -1463,8 +1354,7 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
   SELECT DISTINCT varbl FROM agr_1252 INTO TABLE @lt_mast_vars
     WHERE agr_name = @iv_master.
   LOOP AT lt_mast_vars INTO DATA(lv_mv).
-    READ TABLE gt_usorg_map TRANSPORTING NO FIELDS WITH KEY varbl = lv_mv.
-    IF sy-subrc = 0.
+    IF line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = lv_mv ] ).
       APPEND lv_mv TO lt_dist_vars.
     ENDIF.
   ENDLOOP.
@@ -1494,16 +1384,16 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
         IF lv_varbl = '$RFC_SYSID' OR lv_varbl = '$RFC_CLIENT' OR lv_varbl = '$RFC_USER'.
           APPEND VALUE pt1252( varbl = lv_varbl low = space high = space ) TO lt_final_orgs.
         ELSE.
-          lv_star_auth_ok = abap_true.
+          READ TABLE gt_usorg_map INTO DATA(ls_um_o) WITH TABLE KEY by_varbl COMPONENTS varbl = lv_varbl.
           DATA(lv_org_chk_fld) = COND xuvariable(
-            WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$'
-            THEN lv_varbl+1 ELSE lv_varbl ).
+            WHEN sy-subrc = 0 THEN ls_um_o-field
+            WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$' THEN lv_varbl+1
+            ELSE lv_varbl ).
           AUTHORITY-CHECK OBJECT 'S_USER_VAL'
             ID 'OBJECT'     FIELD '$ORGVALUE$'
             ID 'AUTH_FIELD' FIELD lv_org_chk_fld
             ID 'AUTH_VALUE' FIELD '*'.
           IF sy-subrc <> 0.
-            lv_star_auth_ok = abap_false.
             ev_err = |No S_USER_VAL '*' auth for $ORGVALUE$/{ lv_org_chk_fld } ({ lv_varbl }) on '{ iv_role }'.|.
             EXIT.
           ENDIF.
@@ -2092,10 +1982,11 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form revert_derived_parent
 *&---------------------------------------------------------------------*
-FORM revert_derived_parent USING    iv_derived   TYPE agr_name
-                                    iv_curr_par  TYPE agr_name
-                                    it_orig_orgs TYPE ty_t_agr_1252
-                           CHANGING cv_rev_note  TYPE string.
+FORM revert_derived_parent USING    iv_derived    TYPE agr_name
+                                    iv_curr_par   TYPE agr_name
+                                    iv_new_master TYPE agr_name
+                                    it_orig_orgs  TYPE ty_t_agr_1252
+                           CHANGING cv_rev_note   TYPE string.
   DATA: lv_rev_comp    TYPE string,
         lv_db_par      TYPE agr_name,
         lt_rev_del_ret TYPE STANDARD TABLE OF bapiret2,
@@ -2115,6 +2006,47 @@ FORM revert_derived_parent USING    iv_derived   TYPE agr_name
 
   SELECT SINGLE parent_agr FROM agr_define INTO @lv_db_par
     WHERE agr_name = @iv_derived.
+
+  IF iv_curr_par IS INITIAL.
+    IF lv_db_par = iv_new_master.
+      CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'
+        EXPORTING
+          role          = iv_derived
+          no_dialog     = 'X'
+        TABLES
+          return        = lt_rev_del_ret
+        EXCEPTIONS
+          error_message = 98
+          OTHERS        = 99.
+      lv_rev_del_rc  = sy-subrc.
+      lv_rev_del_err = xsdbool( lv_rev_del_rc <> 0 ).
+      LOOP AT lt_rev_del_ret INTO DATA(ls_sdel_chk) WHERE type CA 'EAX'.
+        lv_rev_del_err = abap_true.
+        EXIT.
+      ENDLOOP.
+      IF lv_rev_del_err = abap_true.
+        ROLLBACK WORK.
+        CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+        PERFORM format_bapi_message USING lt_rev_del_ret CHANGING lv_rev_del_msg.
+        cv_rev_note = | Partial link to '{ iv_new_master }' remained (cleanup failed rc={ lv_rev_del_rc }: { lv_rev_del_msg }).|.
+      ELSE.
+        COMMIT WORK AND WAIT.
+        PERFORM compensate_restore_child_orgs USING iv_derived abap_false it_orig_orgs
+                                              CHANGING lv_rev_comp.
+        cv_rev_note = | Detached partial derivation link from '{ iv_new_master }'.|.
+        IF lv_rev_comp IS NOT INITIAL.
+          cv_rev_note = |{ cv_rev_note } { lv_rev_comp }|.
+        ENDIF.
+      ENDIF.
+    ELSE.
+      PERFORM compensate_restore_child_orgs USING iv_derived abap_false it_orig_orgs
+                                            CHANGING lv_rev_comp.
+      IF lv_rev_comp IS NOT INITIAL.
+        cv_rev_note = | { lv_rev_comp }|.
+      ENDIF.
+    ENDIF.
+    RETURN.
+  ENDIF.
 
   IF lv_db_par IS NOT INITIAL AND lv_db_par <> iv_curr_par.
     CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'

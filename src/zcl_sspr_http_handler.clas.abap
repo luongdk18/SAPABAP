@@ -1797,6 +1797,8 @@ CLASS ZCL_SSPR_HTTP_HANDLER IMPLEMENTATION.
 
       lv_remote = server->request->get_header_field( '~remote_addr' ).
       CONDENSE lv_remote NO-GAPS.
+      DATA(lv_req_sch) = to_lower( server->request->get_header_field( '~uri_scheme' ) ).
+      CONDENSE lv_req_sch NO-GAPS.
       IF me->is_trusted_proxy_ip( lv_remote ) = abap_true.
         lv_req_host = to_lower( server->request->get_header_field( 'x-forwarded-host' ) ).
         IF lv_req_host CS ','.
@@ -1805,14 +1807,29 @@ CLASS ZCL_SSPR_HTTP_HANDLER IMPLEMENTATION.
             lv_req_host = lt_xfh[ lines( lt_xfh ) ].
           ENDIF.
         ENDIF.
+        DATA(lv_xfp_csrf) = to_lower( server->request->get_header_field( 'x-forwarded-proto' ) ).
+        IF lv_xfp_csrf CS ','.
+          DATA lt_xfp_c TYPE STANDARD TABLE OF string WITH EMPTY KEY.
+          SPLIT lv_xfp_csrf AT ',' INTO TABLE lt_xfp_c.
+          IF lt_xfp_c IS NOT INITIAL.
+            lv_xfp_csrf = lt_xfp_c[ lines( lt_xfp_c ) ].
+          ENDIF.
+        ENDIF.
+        CONDENSE lv_xfp_csrf NO-GAPS.
+        IF lv_xfp_csrf = 'http' OR lv_xfp_csrf = 'https'.
+          lv_req_sch = lv_xfp_csrf.
+        ENDIF.
       ENDIF.
       IF lv_req_host IS INITIAL.
         lv_req_host = to_lower( server->request->get_header_field( 'host' ) ).
       ENDIF.
       CONDENSE lv_req_host NO-GAPS.
 
-      " Fail closed if request host cannot be determined
+      " Fail closed if request host cannot be determined or scheme mismatches (http vs https)
       IF lv_req_host IS INITIAL.
+        RETURN.
+      ENDIF.
+      IF ( lv_req_sch = 'http' OR lv_req_sch = 'https' ) AND lv_src_sch <> lv_req_sch.
         RETURN.
       ENDIF.
       IF lv_src_sch = 'https' AND lv_req_host CP '*:443'.

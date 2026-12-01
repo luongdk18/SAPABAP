@@ -370,10 +370,11 @@ FORM upload_and_parse_file USING iv_file TYPE localfile.
     DATA(lv_c1_up) = to_upper( lv_c1 ).
     DATA(lv_c2_up) = to_upper( lv_c2 ).
     IF lv_line_idx = 1.
-      DATA(lv_hdr_line) = to_upper( lv_line ).
-      IF lv_hdr_line CS 'FULL NAME' OR lv_hdr_line CS 'EMAIL' OR lv_hdr_line CS 'DEPARTMENT'
-         OR lv_hdr_line CS 'TCODE' OR lv_hdr_line CS 'ORG_LEVEL' OR lv_hdr_line CS 'OBJECT-FIELD'
-         OR lv_hdr_line CS 'VALUE-LOW' OR lv_hdr_line CS 'COMPOSITE ROLE' OR lv_hdr_line CS 'MASTER ROLE'.
+      IF lv_c1_up = 'ROLE' OR lv_c1_up = 'ROLE NAME' OR lv_c1_up = 'ROLE_NAME'
+         OR lv_c1_up = 'MASTER ROLE' OR lv_c1_up = 'COMPOSITE ROLE' OR lv_c1_up = 'AGR_NAME'
+         OR lv_c2_up = 'FULL NAME' OR lv_c2_up = 'EMAIL' OR lv_c2_up = 'DEPARTMENT'
+         OR lv_c2_up = 'TCODE' OR lv_c2_up = 'ORG_LEVEL' OR lv_c2_up = 'OBJECT-FIELD'
+         OR lv_c2_up = 'VALUE-LOW' OR lv_c2_up = 'DERIVED ROLE'.
         MESSAGE 'Invalid CSV header for Z_USER_02_ASSIGN_ROLE. Expected: Username, Role.' TYPE 'E'.
       ENDIF.
       IF lv_c1_up = 'USERNAME' OR lv_c1_up = 'USER NAME' OR lv_c1_up = 'USER'
@@ -647,17 +648,11 @@ FORM process_assignments.
       CONTINUE.
     ENDIF.
 
-    " Validation 2: Username length <= 12 characters (SAP limit)
-    IF strlen( ls_assign-username ) > 12.
-      ls_res-status  = gc_status_err.
-      ls_res-action  = 'ERROR'.
-      ls_res-message = 'Username exceeds SAP 12-character limit: ' && ls_assign-username.
-      APPEND ls_res TO gt_results.
-      CONTINUE.
-    ENDIF.
-
-    " Validation 3: Check user existence in USR02
-    SELECT SINGLE bname FROM usr02 INTO @DATA(lv_exist_uname)
+    " Validation 2: Check user existence and enforce per-user S_USER_GRP authority BEFORE reading AGR_USERS
+    DATA: lv_exist_uname TYPE xubname,
+          lv_usr_class   TYPE xuclass.
+    CLEAR: lv_exist_uname, lv_usr_class.
+    SELECT SINGLE bname, class FROM usr02 INTO ( @lv_exist_uname, @lv_usr_class )
       WHERE bname = @ls_assign-username.
     IF sy-subrc <> 0.
       ls_res-status  = gc_status_err.
@@ -665,6 +660,35 @@ FORM process_assignments.
       ls_res-message = 'User does not exist in SAP (table USR02).'.
       APPEND ls_res TO gt_results.
       CONTINUE.
+    ENDIF.
+
+    IF p_test = abap_true.
+      AUTHORITY-CHECK OBJECT 'S_USER_GRP'
+        ID 'CLASS' FIELD lv_usr_class
+        ID 'ACTVT' FIELD '03'.
+      IF sy-subrc <> 0.
+        ls_res-status  = gc_status_err.
+        ls_res-action  = 'ERROR'.
+        ls_res-message = |No authorization to display user '{ ls_assign-username }' in group '{ lv_usr_class }' (S_USER_GRP 03).|.
+        APPEND ls_res TO gt_results.
+        CONTINUE.
+      ENDIF.
+    ELSE.
+      AUTHORITY-CHECK OBJECT 'S_USER_GRP'
+        ID 'CLASS' FIELD lv_usr_class
+        ID 'ACTVT' FIELD '22'.
+      IF sy-subrc <> 0.
+        AUTHORITY-CHECK OBJECT 'S_USER_GRP'
+          ID 'CLASS' FIELD lv_usr_class
+          ID 'ACTVT' FIELD '02'.
+        IF sy-subrc <> 0.
+          ls_res-status  = gc_status_err.
+          ls_res-action  = 'ERROR'.
+          ls_res-message = |No authorization to maintain roles for user '{ ls_assign-username }' in group '{ lv_usr_class }' (S_USER_GRP 22/02).|.
+          APPEND ls_res TO gt_results.
+          CONTINUE.
+        ENDIF.
+      ENDIF.
     ENDIF.
 
     " Validation 3b: Abort if any CSV role exceeds SAP 30-char limit (prevents silent drop / Sync wipe)
@@ -777,6 +801,11 @@ FORM process_assignments.
       " is a disjoint future renewal (> p_to), or is still valid today/in the future (to_dat >= sy-datum).
       " Never drop a current/future period of a role that is still listed in the CSV.
       LOOP AT lt_existing_roles INTO DATA(ls_exist_keep).
+        READ TABLE lt_roles_to_add TRANSPORTING NO FIELDS
+          WITH KEY table_line = ls_exist_keep-agr_name.
+        IF sy-subrc = 0.
+          CONTINUE.
+        ENDIF.
         READ TABLE lt_valid_roles TRANSPORTING NO FIELDS
           WITH KEY table_line = ls_exist_keep-agr_name.
         IF sy-subrc = 0 AND ( ( ls_exist_keep-from_dat <= p_from AND ls_exist_keep-to_dat >= p_to )
@@ -1006,6 +1035,9 @@ FORM process_assignments.
 
         IF lv_has_err = abap_true.
           CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
+          CLEAR: ls_res-roles_add_cnt, ls_res-roles_del_cnt, ls_res-roles_keep_cnt,
+                 ls_res-dup_del_cnt, ls_res-assigned_cnt,
+                 ls_res-roles_add, ls_res-roles_del, ls_res-roles_keep, ls_res-dup_roles.
           ls_res-status  = gc_status_err.
           ls_res-action  = 'ERROR'.
           ls_res-message = lv_errmsg.
@@ -1031,6 +1063,10 @@ FORM process_assignments.
                           && |Kept { ls_res-roles_keep_cnt }. Total active: { ls_res-assigned_cnt }.|.
           ENDIF.
 
+          IF lv_errmsg IS NOT INITIAL.
+            ls_res-status  = gc_status_warn.
+            ls_res-message = |{ ls_res-message } BAPI Warning: { lv_errmsg }|.
+          ENDIF.
           IF lt_miss_roles IS NOT INITIAL.
             ls_res-status  = gc_status_warn.
             ls_res-message = |Warning: { lines( lt_miss_roles ) } role(s) missing from SAP: [{ lv_str_missing }]. { ls_res-message }|.

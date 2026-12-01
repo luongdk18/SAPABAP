@@ -669,6 +669,36 @@ FORM aggregate_input_data.
       CONTINUE.
     ENDIF.
 
+    " Uppercase non-quoted org codes (standard SAP org values are uppercase)
+    IF lv_low_str IS NOT INITIAL AND lv_low_str <> ''' '''.
+      TRANSLATE lv_low_str TO UPPER CASE.
+    ENDIF.
+    IF lv_high_str IS NOT INITIAL AND lv_high_str <> ''' '''.
+      TRANSLATE lv_high_str TO UPPER CASE.
+    ENDIF.
+
+    " Validate range integrity (no empty low with high, no '*' with high, no wildcards in ranges, no low > high)
+    IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
+       OR ( lv_high_str IS NOT INITIAL
+            AND ( lv_low_str IS INITIAL
+                  OR lv_low_str CA '*+'
+                  OR lv_high_str CA '*+'
+                  OR lv_low_str > lv_high_str ) ).
+      DATA(lv_bad_rng_a) = COND string(
+        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+        ELSE lv_low_str ).
+      DATA(lv_bad_key_a) = |{ lv_var_str }={ lv_bad_rng_a }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_bad_key_a TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_bad_key_a
+          reason   = |Invalid org range '{ lv_bad_rng_a }' for { lv_var_str } (low/high invalid or wildcard in range).|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
+    ENDIF.
+
     " Apply CONVERSION_EXIT_ALPHA_INPUT for $PRCTR and $KOSTL on condensed string (<=10 pure digits)
     IF lv_var = '$PRCTR' OR lv_var = '$KOSTL'.
       IF lv_low_str IS NOT INITIAL AND strlen( lv_low_str ) <= 10 AND lv_low_str CO '0123456789'.
@@ -972,6 +1002,7 @@ FORM process_org_update.
     CLEAR: lt_newly_bound1, lt_replaced_vals1.
     IF p_fix51 = abap_true.
       PERFORM analyze_and_heal_1251_1250 USING    ls_role-agr_name
+                                                  abap_true
                                          CHANGING lt_pt1251_fix
                                                   lt_pt1250_fix
                                                   lv_fix_1251
@@ -1860,6 +1891,7 @@ FORM process_repair_only.
           lt_replaced_vals2 TYPE ty_t_pt1252.
     CLEAR: lt_newly_bound2, lt_replaced_vals2.
     PERFORM analyze_and_heal_1251_1250 USING    ls_role-agr_name
+                                                abap_false
                                        CHANGING lt_pt1251
                                                 lt_pt1250
                                                 lv_fix_1251
@@ -1926,18 +1958,21 @@ FORM process_repair_only.
     ENDLOOP.
 
     LOOP AT lt_pt1251 INTO DATA(ls_p51)
-      WHERE deleted = space AND copied <> 'I' AND low CP '$*'.
-      IF line_exists( lt_act_k2[ object = ls_p51-object auth = ls_p51-auth ] )
-         AND line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = ls_p51-low ] ).
-        APPEND ls_p51-low TO lt_active_vars.
+      WHERE deleted = space AND copied <> 'I' AND low CP '$*' AND high IS INITIAL.
+      IF line_exists( lt_act_k2[ object = ls_p51-object auth = ls_p51-auth ] ).
+        READ TABLE gt_usorg_map INTO DATA(ls_um_p2) WITH TABLE KEY field = ls_p51-field.
+        IF sy-subrc = 0 AND ls_um_p2-varbl = ls_p51-low.
+          APPEND ls_p51-low TO lt_active_vars.
+        ENDIF.
       ENDIF.
     ENDLOOP.
     SORT lt_active_vars.
     DELETE ADJACENT DUPLICATES FROM lt_active_vars.
 
     " Check each active $VARBL (preserve ALL maintained multi-value rows!)
-    DATA lv_sval_err2 TYPE string.
-    CLEAR lv_sval_err2.
+    DATA: lv_sval_err2    TYPE string,
+          lv_starred_var2 TYPE string.
+    CLEAR: lv_sval_err2, lv_starred_var2.
     LOOP AT lt_active_vars INTO DATA(lv_avar).
       DATA(lv_has_any_row)   = abap_false.
       DATA(lv_has_maint_row) = abap_false.
@@ -1981,6 +2016,8 @@ FORM process_repair_only.
           IF lv_sval_err2 IS NOT INITIAL.
             EXIT.
           ENDIF.
+          lv_starred_var2 = COND #( WHEN lv_starred_var2 IS INITIAL THEN |{ lv_avar }|
+                                    ELSE |{ lv_starred_var2 }, { lv_avar }| ).
         ENDIF.
         APPEND VALUE pt1252( varbl = lv_avar low = lv_new_def high = space ) TO lt_pt1252.
         lv_fix_1252 = abap_true.
@@ -2010,6 +2047,8 @@ FORM process_repair_only.
             IF lv_sval_err2 IS NOT INITIAL.
               EXIT.
             ENDIF.
+            lv_starred_var2 = COND #( WHEN lv_starred_var2 IS INITIAL THEN |{ lv_avar }|
+                                      ELSE |{ lv_starred_var2 }, { lv_avar }| ).
           ENDIF.
           DELETE lt_pt1252 WHERE varbl = lv_avar.
           APPEND VALUE pt1252( varbl = lv_avar low = lv_unm_def high = space ) TO lt_pt1252.
@@ -2066,6 +2105,11 @@ FORM process_repair_only.
     ENDIF.
 
     DATA(lv_needs_save) = xsdbool( lv_fix_1251 = abap_true OR lv_fix_1250 = abap_true OR lv_fix_1252 = abap_true ).
+    IF lv_starred_var2 IS NOT INITIAL.
+      ls_res-orgs_detail = COND #( WHEN ls_res-orgs_detail IS INITIAL
+                                   THEN |Defaulted to '*': { lv_starred_var2 }|
+                                   ELSE |{ ls_res-orgs_detail }; Defaulted to '*': { lv_starred_var2 }| ).
+    ENDIF.
 
     " 6. Simulation Mode
     IF p_test = abap_true.
@@ -2078,6 +2122,9 @@ FORM process_repair_only.
         ls_res-message = |[Simulated] Will repair { lv_fixed_flds } Org field(s) and { lv_fixed_auths } Auth node(s) to Standard.|.
         IF lv_fix_1252 = abap_true.
           ls_res-message = |{ ls_res-message } Will sync missing/empty AGR_1252 org entries.|.
+        ENDIF.
+        IF lv_starred_var2 IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Unmaintained org(s) [{ lv_starred_var2 }] -> '*'.|.
         ENDIF.
         IF lv_kept_heal2 IS NOT INITIAL.
           ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal2 }] will keep former concrete AGR_1251 values in AGR_1252.|.
@@ -2192,6 +2239,9 @@ FORM process_repair_only.
             ls_res-message = |Repaired { lv_fixed_flds } field(s) / { lv_fixed_auths } auth(s). Profile regeneration skipped.|.
           ENDIF.
         ENDIF.
+        IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL AND lv_starred_var2 IS NOT INITIAL.
+          ls_res-message = |{ ls_res-message } Defaulted unmaintained org(s) [{ lv_starred_var2 }] to '*'.|.
+        ENDIF.
         IF lv_enq_ok = abap_true AND lv_save_err IS INITIAL AND lv_kept_heal2 IS NOT INITIAL.
           ls_res-message = |{ ls_res-message } Healed org(s) [{ lv_kept_heal2 }] kept former concrete values in AGR_1252.|.
         ENDIF.
@@ -2289,17 +2339,18 @@ ENDFORM.
 * Re-evaluates 'M'/'G' AGR_1250 headers of healed auths per LSUPRNF22
 * while preserving manually added ('U') AGR_1250 object headers.
 *&---------------------------------------------------------------------*
-FORM analyze_and_heal_1251_1250 USING    iv_role          TYPE agr_name
-                                CHANGING ct_pt1251        TYPE ty_t_pt1251
-                                         ct_pt1250        TYPE ty_t_pt1250
-                                         ev_fix_1251      TYPE abap_bool
-                                         ev_fix_1250      TYPE abap_bool
-                                         ev_fixed_flds    TYPE i
-                                         ev_fixed_auth    TYPE i
-                                         ev_detail        TYPE string
-                                         ev_read_err      TYPE string
-                                         et_newly_bound   TYPE ty_t_var_objfld
-                                         et_replaced_vals TYPE ty_t_pt1252.
+FORM analyze_and_heal_1251_1250 USING    iv_role               TYPE agr_name
+                                         iv_preserve_overrides TYPE abap_bool
+                                CHANGING ct_pt1251             TYPE ty_t_pt1251
+                                         ct_pt1250             TYPE ty_t_pt1250
+                                         ev_fix_1251           TYPE abap_bool
+                                         ev_fix_1250           TYPE abap_bool
+                                         ev_fixed_flds         TYPE i
+                                         ev_fixed_auth         TYPE i
+                                         ev_detail             TYPE string
+                                         ev_read_err           TYPE string
+                                         et_newly_bound        TYPE ty_t_var_objfld
+                                         et_replaced_vals      TYPE ty_t_pt1252.
   TYPES: BEGIN OF ty_hdr_mod,
            object   TYPE xuobject,
            auth     TYPE xuauth,
@@ -2313,13 +2364,20 @@ FORM analyze_and_heal_1251_1250 USING    iv_role          TYPE agr_name
   DATA: lt_act_hdr      TYPE HASHED TABLE OF ty_hdr_mod WITH UNIQUE KEY object auth,
         lt_seen_key     TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line,
         lt_healed_auths TYPE HASHED TABLE OF ty_obj_auth_key WITH UNIQUE KEY object auth,
+        lt_maint_52     TYPE HASHED TABLE OF agval WITH UNIQUE KEY table_line,
         lt_clean        TYPE STANDARD TABLE OF pt1251,
         lv_key          TYPE string,
         lv_det_item     TYPE string.
 
   CLEAR: ct_pt1251, ct_pt1250, ev_fix_1251, ev_fix_1250,
          ev_fixed_flds, ev_fixed_auth, ev_detail, ev_read_err,
-         et_newly_bound, et_replaced_vals.
+         et_newly_bound, et_replaced_vals, lt_maint_52.
+
+  IF iv_preserve_overrides = abap_true.
+    SELECT DISTINCT varbl FROM agr_1252 INTO TABLE @lt_maint_52
+      WHERE agr_name = @iv_role
+        AND ( ( low <> @space AND low <> '-1' AND low <> '$' ) OR high <> @space ).
+  ENDIF.
 
   CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
 
@@ -2375,6 +2433,18 @@ FORM analyze_and_heal_1251_1250 USING    iv_role          TYPE agr_name
       IF sy-subrc = 0.
         READ TABLE gt_usorg_map INTO DATA(ls_um) WITH TABLE KEY field = ls_f51-field.
         IF sy-subrc = 0.
+          " Mode 1 (CSV Update): preserve intentional concrete 'M'/'U' per-object overrides
+          " when AGR_1252 already holds a maintained value (Mode 2 Repair still forces $VARBL).
+          IF iv_preserve_overrides = abap_true
+             AND ( ls_f51-modified = 'M' OR ls_f51-modified = 'U' )
+             AND ( ( ls_f51-low IS NOT INITIAL AND ls_f51-low <> '-1'
+                     AND ls_f51-low <> '$' AND ls_f51-low <> ls_um-varbl )
+                   OR ls_f51-high IS NOT INITIAL )
+             AND line_exists( lt_maint_52[ table_line = ls_um-varbl ] ).
+            APPEND ls_f51 TO lt_clean.
+            CONTINUE.
+          ENDIF.
+
           lv_key = |{ ls_f51-object }:{ ls_f51-auth }:{ ls_f51-field }|.
           IF line_exists( lt_seen_key[ table_line = lv_key ] ).
             IF ( ls_f51-low IS NOT INITIAL AND ls_f51-low <> '-1'
@@ -2391,8 +2461,9 @@ FORM analyze_and_heal_1251_1250 USING    iv_role          TYPE agr_name
           ENDIF.
           INSERT lv_key INTO TABLE lt_seen_key.
 
+          " Clean Manual ('U') rows already bound to $VARBL do not need false re-healing
           IF ls_f51-low <> ls_um-varbl OR ls_f51-high IS NOT INITIAL
-             OR ls_f51-modified <> 'S'.
+             OR ( ls_f51-modified <> 'S' AND ls_f51-modified <> 'U' ).
             IF ( ls_f51-low IS NOT INITIAL AND ls_f51-low <> '-1'
                  AND ls_f51-low <> '$' AND ls_f51-low <> ls_um-varbl )
                OR ls_f51-high IS NOT INITIAL.
@@ -2739,6 +2810,7 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
         lt_replaced_par    TYPE ty_t_pt1252.
   CLEAR: lt_newly_bound_par, lt_replaced_par.
   PERFORM analyze_and_heal_1251_1250 USING    iv_parent_role
+                                              abap_false
                                      CHANGING lt_pt1251_par
                                               lt_pt1250_par
                                               lv_fix_51
@@ -2786,10 +2858,12 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
     INSERT VALUE ty_par_act_k( object = ls_ph-object auth = ls_ph-auth ) INTO TABLE lt_par_act_k.
   ENDLOOP.
   LOOP AT lt_pt1251_par INTO DATA(ls_pf)
-    WHERE deleted = space AND copied <> 'I' AND low CP '$*'.
-    IF line_exists( lt_par_act_k[ object = ls_pf-object auth = ls_pf-auth ] )
-       AND line_exists( gt_usorg_map[ KEY by_varbl COMPONENTS varbl = ls_pf-low ] ).
-      APPEND ls_pf-low TO lt_par_vars.
+    WHERE deleted = space AND copied <> 'I' AND low CP '$*' AND high IS INITIAL.
+    IF line_exists( lt_par_act_k[ object = ls_pf-object auth = ls_pf-auth ] ).
+      READ TABLE gt_usorg_map INTO DATA(ls_um_pf) WITH TABLE KEY field = ls_pf-field.
+      IF sy-subrc = 0 AND ls_um_pf-varbl = ls_pf-low.
+        APPEND ls_pf-low TO lt_par_vars.
+      ENDIF.
     ENDIF.
   ENDLOOP.
   SORT lt_par_vars.
@@ -2800,6 +2874,12 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
     IF sy-subrc <> 0.
       APPEND VALUE pt1252( varbl = lv_pv low = '-1' high = space ) TO lt_pt1252_par.
       lv_fix_52 = abap_true.
+    ELSE.
+      LOOP AT lt_pt1252_par ASSIGNING FIELD-SYMBOL(<ls_p52_dol>)
+        WHERE varbl = lv_pv AND low = '$' AND high IS INITIAL.
+        <ls_p52_dol>-low = '-1'.
+        lv_fix_52 = abap_true.
+      ENDLOOP.
     ENDIF.
   ENDLOOP.
 
@@ -2856,7 +2936,9 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
   IF lv_fix_51 = abap_true OR lv_fix_50 = abap_true OR lv_fix_52 = abap_true.
     ev_healed = abap_true.
     IF iv_test = abap_false.
-      DATA(lv_par_has_m1) = xsdbool( line_exists( lt_pt1252_par[ low = space high = space ] ) ).
+      DATA(lv_par_has_m1) = xsdbool(
+        line_exists( lt_pt1252_par[ low = space high = space ] )
+        OR line_exists( lt_pt1252_par[ low = '$' high = space ] ) ).
       DATA(lv_par_gen) = COND abap_bool( WHEN iv_genprf = abap_true AND lv_par_has_m1 = abap_false
                                          THEN abap_true ELSE abap_false ).
 
@@ -3151,13 +3233,13 @@ FORM check_org_s_user_val USING    iv_varbl TYPE clike
   lv_lo = COND xuval( WHEN iv_low = ''' ''' OR iv_low = '''''' THEN space ELSE iv_low ).
   lv_hi = COND xuval( WHEN iv_high = ''' ''' OR iv_high = '''''' THEN space ELSE iv_high ).
 
-  IF iv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+  IF ( iv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo CA '*+'.
     AUTHORITY-CHECK OBJECT 'S_USER_VAL'
       ID 'OBJECT'     FIELD '$ORGVALUE$'
       ID 'AUTH_FIELD' FIELD lv_org_fld
       ID 'AUTH_VALUE' FIELD '*'.
     IF sy-subrc <> 0.
-      ev_err = |Missing S_USER_VAL '*' auth for interval { lv_varbl } ($ORGVALUE$/{ lv_org_fld } [{ iv_low }-{ iv_high }]).|.
+      ev_err = |Missing S_USER_VAL '*' auth for interval/pattern { lv_varbl } ($ORGVALUE$/{ lv_org_fld } [{ iv_low }-{ iv_high }]).|.
       RETURN.
     ENDIF.
   ELSE.

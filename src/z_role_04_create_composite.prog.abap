@@ -589,7 +589,7 @@ FORM process_composite_roles.
     ENDIF.
 
     DATA(lv_req_actvt) = COND activ_auth(
-      WHEN p_test = abap_true THEN '03'
+      WHEN p_test = abap_true OR ( lv_exists = abap_true AND p_upd = abap_false ) THEN '03'
       WHEN lv_exists = abap_true THEN '02'
       ELSE '01' ).
     AUTHORITY-CHECK OBJECT 'S_USER_AGR'
@@ -599,6 +599,19 @@ FORM process_composite_roles.
       ls_res-status  = gc_status_err.
       ls_res-action  = 'ERROR'.
       ls_res-message = |No authorization for role '{ ls_comp-role_name }' (S_USER_AGR, ACTVT { lv_req_actvt }).|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
+
+    " Early skip when existing composite role will not be modified (p_upd = space)
+    IF lv_exists = abap_true AND p_upd = abap_false.
+      SELECT COUNT(*) FROM agr_agrs INTO @ls_res-assigned_cnt
+        WHERE agr_name = @ls_comp-role_name.
+      ls_res-status  = gc_status_warn.
+      ls_res-action  = COND #( WHEN p_test = abap_true THEN 'SIMULATE' ELSE 'SKIPPED' ).
+      ls_res-message = COND #( WHEN p_test = abap_true
+                               THEN '[Simulated] Composite role exists; would skip (Update option unselected).'
+                               ELSE 'Composite role already exists in SAP; skipped (Update option unselected).' ).
       APPEND ls_res TO gt_results.
       CONTINUE.
     ENDIF.
@@ -1199,7 +1212,7 @@ FORM process_composite_roles.
           OTHERS         = 1.
       IF sy-subrc = 0.
         lv_post_enq = abap_true.
-        IF p_sync = abap_true.
+        IF p_sync = abap_true AND lt_missing_sgl IS INITIAL AND lt_colls_sgl IS INITIAL.
           SELECT child_agr FROM agr_agrs INTO TABLE @DATA(lt_post_chk)
             WHERE agr_name = @ls_comp-role_name.
           DATA lt_conc_del TYPE STANDARD TABLE OF agr_txt.
@@ -1228,10 +1241,21 @@ FORM process_composite_roles.
                 return             = lt_bapiret
               EXCEPTIONS
                 OTHERS             = 1.
-            IF sy-subrc <> 0.
-              lv_op_warn = COND #( WHEN lv_op_warn IS INITIAL
-                                   THEN |Concurrent single-role removal warning (rc={ sy-subrc })|
-                                   ELSE |{ lv_op_warn } \| Concurrent removal warning (rc={ sy-subrc })| ).
+            DATA(lv_conc_rc) = sy-subrc.
+            DATA(lv_conc_err) = ``.
+            PERFORM format_bapi_message USING lt_bapiret CHANGING lv_conc_err.
+            IF lv_conc_rc <> 0 OR lv_conc_err IS NOT INITIAL.
+              DATA(lv_c_warn) = COND string(
+                WHEN lv_conc_err IS NOT INITIAL THEN |Concurrent removal warning: { lv_conc_err }|
+                ELSE |Concurrent single-role removal warning (rc={ lv_conc_rc })| ).
+              lv_op_warn = COND #( WHEN lv_op_warn IS INITIAL THEN lv_c_warn
+                                   ELSE |{ lv_op_warn } \| { lv_c_warn }| ).
+            ELSE.
+              LOOP AT lt_conc_del INTO DATA(ls_cd_ok).
+                ls_res-roles_del_cnt = ls_res-roles_del_cnt + 1.
+                ls_res-roles_del = COND #( WHEN ls_res-roles_del IS INITIAL THEN |{ ls_cd_ok-agr_name }|
+                                           ELSE |{ ls_res-roles_del }, { ls_cd_ok-agr_name }| ).
+              ENDLOOP.
             ENDIF.
             CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
               EXPORTING
@@ -1297,11 +1321,15 @@ FORM process_composite_roles.
     ENDIF.
 
     IF lt_missing_sgl IS NOT INITIAL.
-      ls_res-status  = gc_status_warn.
+      IF ls_res-status = gc_status_ok.
+        ls_res-status = gc_status_warn.
+      ENDIF.
       ls_res-message = |Warning: { lines( lt_missing_sgl ) } role(s) missing from SAP: [{ lv_missing_str }]. { ls_res-message }|.
     ENDIF.
     IF lt_colls_sgl IS NOT INITIAL.
-      ls_res-status  = gc_status_warn.
+      IF ls_res-status = gc_status_ok.
+        ls_res-status = gc_status_warn.
+      ENDIF.
       ls_res-message = |Warning: { lines( lt_colls_sgl ) } composite/self role(s) excluded (cannot nest): [{ lv_colls_str }]. { ls_res-message }|.
     ENDIF.
 
