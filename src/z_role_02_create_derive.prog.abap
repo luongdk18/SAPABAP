@@ -108,6 +108,22 @@ AT SELECTION-SCREEN ON p_file.
 *----------------------------------------------------------------------*
 START-OF-SELECTION.
   PERFORM check_authority.
+  IF p_test = abap_false.
+    CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+      EXCEPTIONS
+        no_automatic_recording  = 1
+        automatic_recording     = 2
+        no_changes_allowed      = 3
+        no_transport_allowed    = 4
+        no_solman_rfc_available = 5
+        rfc_error               = 6
+        OTHERS                  = 7.
+    IF sy-subrc = 3.
+      MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'E'.
+    ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+      MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'E'.
+    ENDIF.
+  ENDIF.
   CLEAR gt_usorg_map.
   SELECT * FROM usorg INTO TABLE @gt_usorg_map.
   PERFORM upload_and_parse_file.
@@ -431,7 +447,7 @@ FORM aggregate_input_data.
         lv_d_role TYPE agr_name,
         lv_d_desc TYPE agr_title.
 
-  CLEAR: gt_derive_roles, gt_oversized_roles.
+  CLEAR: gt_derive_roles, gt_oversized_roles, gt_results.
 
   LOOP AT gt_raw_rows INTO DATA(ls_raw).
     lv_m_raw = to_upper( condense( ls_raw-col1 ) ).
@@ -508,8 +524,7 @@ FORM process_role_derivation.
         lv_gen_err         TYPE string,
         lv_desc_warn       TYPE string.
 
-  CLEAR gt_results.
-
+  " Keep any duplicate-conflict warnings staged in gt_results by aggregate_input_data
   " Report oversized (>30 char) master/derived role names explicitly
   LOOP AT gt_oversized_roles INTO DATA(ls_bad_ov).
     CLEAR ls_res.
@@ -760,9 +775,13 @@ FORM process_role_derivation.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group = ls_drv-derived_role
+          chk_setting    = space
           no_dialog      = 'X'
         EXCEPTIONS
-          OTHERS         = 1.
+          foreign_lock            = 1
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -1174,12 +1193,22 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 FORM format_bapi_message USING    it_bapiret TYPE bapiret2_t
                          CHANGING cv_msg     TYPE string.
+  DATA lv_txt TYPE string.
   CLEAR cv_msg.
   LOOP AT it_bapiret INTO DATA(ls_bapi) WHERE type CA 'EAX'.
+    lv_txt = ls_bapi-message.
+    IF lv_txt IS INITIAL AND ls_bapi-id IS NOT INITIAL.
+      MESSAGE ID ls_bapi-id TYPE 'S' NUMBER ls_bapi-number
+        WITH ls_bapi-message_v1 ls_bapi-message_v2 ls_bapi-message_v3 ls_bapi-message_v4
+        INTO lv_txt.
+    ENDIF.
+    IF lv_txt IS INITIAL.
+      lv_txt = |BAPI { ls_bapi-type } ({ ls_bapi-id }/{ ls_bapi-number })|.
+    ENDIF.
     IF cv_msg IS INITIAL.
-      cv_msg = ls_bapi-message.
+      cv_msg = lv_txt.
     ELSE.
-      CONCATENATE cv_msg '|' ls_bapi-message INTO cv_msg SEPARATED BY space.
+      CONCATENATE cv_msg '|' lv_txt INTO cv_msg SEPARATED BY space.
     ENDIF.
   ENDLOOP.
 ENDFORM.
@@ -1193,6 +1222,23 @@ FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
   DATA: lt_bapiret TYPE STANDARD TABLE OF bapiret2.
 
   CLEAR: ev_gen_subrc, ev_gen_err, lt_bapiret.
+  " Hold explicit enqueue lock across SUPRN_DARK_MANIPULATE_PROFILE (matches PRGN_AUTO_GENERATE_PROFILE_NEW)
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group = iv_role
+      chk_setting    = space
+      no_dialog      = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    ev_gen_subrc = sy-subrc.
+    ev_gen_err   = |Role '{ iv_role }' is locked before profile generation (rc={ sy-subrc }).|.
+    RETURN.
+  ENDIF.
+
   " Always pass fill_orgs_with_star = space: when p_adjust = 'X', restore_and_sync_org_levels
   " already fills permitted orgs explicitly (exempting $RFC_SYSID/$RFC_CLIENT/$RFC_USER with
   " S_USER_VAL checks); when p_adjust = ' ', never let dark gen bypass the $RFC_* guard.
@@ -1242,6 +1288,11 @@ FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
     ROLLBACK WORK.
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
   ENDIF.
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = iv_role
+    EXCEPTIONS
+      OTHERS         = 0.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
@@ -1266,13 +1317,29 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
   CLEAR: lt_cur_orgs, lt_dist_vars, lt_role_vars, lt_mast_vars,
          lt_final_orgs, lv_comp_note, ev_err.
 
-  " TOCTOU Prevention (HIGH-04): Hold continuous lock from pre-read repair through 1252 save
+  " Clean Org variable bindings in AGR_1251/1250 under its own lock + commit boundary FIRST
+  " so PRGN_UPDATE_DATABASE's commit never drops the _scope='2' lock before 1252 read/save
+  PERFORM fix_derived_1251_org_bindings USING iv_role abap_false CHANGING ev_err.
+  IF ev_err IS NOT INITIAL.
+    PERFORM compensate_restore_child_orgs USING iv_role abap_false it_orig_orgs
+                                          CHANGING lv_comp_note.
+    IF lv_comp_note IS NOT INITIAL.
+      ev_err = |{ ev_err } { lv_comp_note }|.
+    ENDIF.
+    RETURN.
+  ENDIF.
+
+  " Acquire fresh _scope='2' lock for 1252 read -> merge -> 1252 save
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
     EXPORTING
       activity_group = iv_role
+      chk_setting    = space
       no_dialog      = 'X'
     EXCEPTIONS
-      OTHERS         = 1.
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
   IF sy-subrc <> 0.
     DATA(lv_enq_sync_rc) = sy-subrc.
     PERFORM compensate_restore_child_orgs USING iv_role abap_false it_orig_orgs
@@ -1282,22 +1349,6 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
   ENDIF.
 
   CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-
-  " Clean Org variable bindings in AGR_1251/1250 FIRST so new $VARBLs are visible
-  PERFORM fix_derived_1251_org_bindings USING iv_role abap_true CHANGING ev_err.
-  IF ev_err IS NOT INITIAL.
-    PERFORM compensate_restore_child_orgs USING iv_role abap_true it_orig_orgs
-                                          CHANGING lv_comp_note.
-    IF lv_comp_note IS NOT INITIAL.
-      ev_err = |{ ev_err } { lv_comp_note }|.
-    ENDIF.
-    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
-      EXPORTING
-        activity_group = iv_role
-      EXCEPTIONS
-        OTHERS         = 0.
-    RETURN.
-  ENDIF.
 
   CALL FUNCTION 'PRGN_1252_READ_ORG_LEVELS'
     EXPORTING
@@ -1381,9 +1432,8 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
         IF lv_varbl = '$RFC_SYSID' OR lv_varbl = '$RFC_CLIENT' OR lv_varbl = '$RFC_USER'.
           APPEND VALUE pt1252( varbl = lv_varbl low = space high = space ) TO lt_final_orgs.
         ELSE.
-          READ TABLE gt_usorg_map INTO DATA(ls_um_o) WITH TABLE KEY by_varbl COMPONENTS varbl = lv_varbl.
+          " SAP PFCG (SUPRN_CHECK_S_USER_VAL) checks $ORGVALUE$ against VARBL+1 (strip leading '$')
           DATA(lv_org_chk_fld) = COND xuvariable(
-            WHEN sy-subrc = 0 THEN ls_um_o-field
             WHEN strlen( lv_varbl ) > 1 AND lv_varbl(1) = '$' THEN lv_varbl+1
             ELSE lv_varbl ).
           AUTHORITY-CHECK OBJECT 'S_USER_VAL'
@@ -1434,6 +1484,12 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     ENDIF.
 
     IF ev_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -1442,18 +1498,20 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
       ENDIF.
     ENDIF.
 
+    DATA(lv_deq_done) = abap_false.
     IF ev_err IS INITIAL.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = iv_role
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ELSE.
       ROLLBACK WORK.
       CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
-      PERFORM compensate_restore_child_orgs USING iv_role abap_true it_orig_orgs
+      " Clear gt_roles_enqd cache after ROLLBACK drops _scope = '2' lock, then re-lock inside compensation
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+        EXPORTING
+          activity_group = iv_role
+        EXCEPTIONS
+          OTHERS         = 0.
+      lv_deq_done = abap_true.
+      PERFORM compensate_restore_child_orgs USING iv_role abap_false it_orig_orgs
                                             CHANGING lv_comp_note.
       IF lv_comp_note IS NOT INITIAL.
         ev_err = |{ ev_err } { lv_comp_note }|.
@@ -1461,11 +1519,13 @@ FORM restore_and_sync_org_levels USING    iv_role      TYPE agr_name
     ENDIF.
   ENDIF.
 
-  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
-    EXPORTING
-      activity_group = iv_role
-    EXCEPTIONS
-      OTHERS         = 0.
+  IF lv_deq_done = abap_false.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING
+        activity_group = iv_role
+      EXCEPTIONS
+        OTHERS         = 0.
+  ENDIF.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
@@ -1516,9 +1576,13 @@ FORM fix_derived_1251_org_bindings USING    iv_role        TYPE agr_name
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
         activity_group = iv_role
+        chk_setting    = space
         no_dialog      = 'X'
       EXCEPTIONS
-        OTHERS         = 1.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       ev_err = |Role '{ iv_role }' is locked during $VARBL repair (rc={ sy-subrc }).|.
       RETURN.
@@ -1724,6 +1788,12 @@ FORM fix_derived_1251_org_bindings USING    iv_role        TYPE agr_name
     ENDIF.
 
     IF ev_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -1733,12 +1803,6 @@ FORM fix_derived_1251_org_bindings USING    iv_role        TYPE agr_name
     ENDIF.
 
     IF ev_err IS INITIAL.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = iv_role
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ELSE.
       ROLLBACK WORK.
@@ -1924,9 +1988,13 @@ FORM compensate_restore_child_orgs USING    iv_role        TYPE agr_name
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
         activity_group = iv_role
+        chk_setting    = space
         no_dialog      = 'X'
       EXCEPTIONS
-        OTHERS         = 1.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       cv_note = |Compensation failed: could not enqueue '{ iv_role }' to restore original AGR_1252 (rc={ sy-subrc }).|.
       RETURN.
@@ -1946,6 +2014,12 @@ FORM compensate_restore_child_orgs USING    iv_role        TYPE agr_name
   ENDIF.
 
   IF lv_err_cmp = abap_false.
+    CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+      EXPORTING
+        activity_group = iv_role
+        no_commit      = 'X'
+      EXCEPTIONS
+        OTHERS         = 0.
     CALL FUNCTION 'PRGN_UPDATE_DATABASE'
       EXCEPTIONS
         OTHERS = 1.
@@ -1955,12 +2029,6 @@ FORM compensate_restore_child_orgs USING    iv_role        TYPE agr_name
   ENDIF.
 
   IF lv_err_cmp = abap_false.
-    CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-      EXPORTING
-        activity_group = iv_role
-        no_commit      = 'X'
-      EXCEPTIONS
-        OTHERS         = 0.
     COMMIT WORK AND WAIT.
     cv_note = |Compensated: restored { lines( lt_pt1252_cmp ) } original AGR_1252 org row(s).|.
   ELSE.

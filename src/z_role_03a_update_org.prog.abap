@@ -207,6 +207,22 @@ AT SELECTION-SCREEN.
 *----------------------------------------------------------------------*
 START-OF-SELECTION.
   PERFORM check_authority_global.
+  IF p_test = abap_false.
+    CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+      EXCEPTIONS
+        no_automatic_recording  = 1
+        automatic_recording     = 2
+        no_changes_allowed      = 3
+        no_transport_allowed    = 4
+        no_solman_rfc_available = 5
+        rfc_error               = 6
+        OTHERS                  = 7.
+    IF sy-subrc = 3.
+      MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'E'.
+    ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+      MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'E'.
+    ENDIF.
+  ENDIF.
   PERFORM load_usorg_mapping.
   IF rb_m_csv = abap_true.
     PERFORM upload_and_parse_file.
@@ -664,6 +680,14 @@ FORM aggregate_input_data.
       ENDIF.
     ENDIF.
 
+    " Re-normalize empty-quote literal after formula stripping or inline range split
+    IF lv_low_str = '''''' OR lv_low_str = ''' '''.
+      lv_low_str = ''' '''.
+    ENDIF.
+    IF lv_high_str = '''''' OR lv_high_str = ''' '''.
+      lv_high_str = ''' '''.
+    ENDIF.
+
     " Skip rows where both low and high values are genuinely blank (avoid overwriting with empty)
     IF lv_low_str IS INITIAL AND lv_high_str IS INITIAL.
       CONTINUE.
@@ -677,29 +701,8 @@ FORM aggregate_input_data.
       TRANSLATE lv_high_str TO UPPER CASE.
     ENDIF.
 
-    " Validate range integrity (no empty low with high, no '*' with high, no wildcards in ranges, no low > high)
-    IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
-       OR ( lv_high_str IS NOT INITIAL
-            AND ( lv_low_str IS INITIAL
-                  OR lv_low_str CA '*+'
-                  OR lv_high_str CA '*+'
-                  OR lv_low_str > lv_high_str ) ).
-      DATA(lv_bad_rng_a) = COND string(
-        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
-        ELSE lv_low_str ).
-      DATA(lv_bad_key_a) = |{ lv_var_str }={ lv_bad_rng_a }|.
-      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_bad_key_a TRANSPORTING NO FIELDS.
-      IF sy-subrc <> 0.
-        APPEND VALUE ty_invalid_item(
-          agr_name = lv_role_raw
-          item     = lv_bad_key_a
-          reason   = |Invalid org range '{ lv_bad_rng_a }' for { lv_var_str } (low/high invalid or wildcard in range).|
-        ) TO gt_invalid_items.
-      ENDIF.
-      CONTINUE.
-    ENDIF.
-
-    " Apply CONVERSION_EXIT_ALPHA_INPUT for $PRCTR and $KOSTL on condensed string (<=10 pure digits)
+    " Apply CONVERSION_EXIT_ALPHA_INPUT for $PRCTR and $KOSTL BEFORE range order validation
+    " (pure <=10 digits only, so blanks/wildcards remain untouched for the range check below)
     IF lv_var = '$PRCTR' OR lv_var = '$KOSTL'.
       IF lv_low_str IS NOT INITIAL AND strlen( lv_low_str ) <= 10 AND lv_low_str CO '0123456789'.
         lv_alpha_10 = lv_low_str.
@@ -719,6 +722,34 @@ FORM aggregate_input_data.
             output = lv_alpha_10.
         lv_high_str = lv_alpha_10.
       ENDIF.
+    ENDIF.
+
+    " Validate range integrity (no empty low with high, no '*' with high, no wildcards/multi-sep in ranges, no low > high)
+    DATA(lv_org_lo_cmp) = COND string( WHEN lv_low_str  = ''' ''' THEN ` ` ELSE lv_low_str ).
+    DATA(lv_org_hi_cmp) = COND string( WHEN lv_high_str = ''' ''' THEN ` ` ELSE lv_high_str ).
+    IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
+       OR ( lv_high_str IS NOT INITIAL
+            AND ( lv_low_str IS INITIAL
+                  OR lv_low_str CA '*+'
+                  OR lv_high_str CA '*+'
+                  OR lv_low_str CS ' - '
+                  OR lv_low_str CS ':'
+                  OR lv_high_str CS ' - '
+                  OR lv_high_str CS ':'
+                  OR lv_org_lo_cmp > lv_org_hi_cmp ) ).
+      DATA(lv_bad_rng_a) = COND string(
+        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+        ELSE lv_low_str ).
+      DATA(lv_bad_key_a) = |{ lv_var_str }={ lv_bad_rng_a }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_bad_key_a TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_bad_key_a
+          reason   = |Invalid org range '{ lv_bad_rng_a }' for { lv_var_str } (low/high invalid or wildcard in range).|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
     ENDIF.
 
     IF strlen( lv_low_str ) > 40 OR strlen( lv_high_str ) > 40.
@@ -882,6 +913,17 @@ FORM process_org_update.
   ENDLOOP.
 
   LOOP AT gt_roles INTO DATA(ls_role).
+    " Atomic per-role safety: block updating any role that had invalid CSV row(s)
+    " (prevents Two-Way Sync + p_astnon from widening dropped/typo'd org levels to '*')
+    IF line_exists( gt_invalid_items[ agr_name = ls_role-agr_name ] ).
+      CLEAR ls_res.
+      ls_res-status       = gc_status_err.
+      ls_res-action       = 'SKIPPED'.
+      ls_res-agr_name     = ls_role-agr_name.
+      ls_res-message      = |Role '{ ls_role-agr_name }' aborted: CSV contains invalid org row(s) listed above. Fix CSV and retry.|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
     DATA: lv_heal_read_err TYPE string,
           lv_widened_vars  TYPE string,
           lv_kept_heal     TYPE string.
@@ -981,11 +1023,13 @@ FORM process_org_update.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group          = ls_role-agr_name
+          chk_setting             = space
           no_dialog               = 'X'
         EXCEPTIONS
           foreign_lock            = 1
-          transport_check_problem = 2
-          OTHERS                  = 3.
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -1776,6 +1820,17 @@ FORM process_repair_only.
   ENDLOOP.
 
   LOOP AT gt_roles INTO DATA(ls_role).
+    " Atomic per-role safety: block updating any role that had invalid CSV row(s)
+    " (prevents Two-Way Sync + p_astnon from widening dropped/typo'd org levels to '*')
+    IF line_exists( gt_invalid_items[ agr_name = ls_role-agr_name ] ).
+      CLEAR ls_res.
+      ls_res-status       = gc_status_err.
+      ls_res-action       = 'SKIPPED'.
+      ls_res-agr_name     = ls_role-agr_name.
+      ls_res-message      = |Role '{ ls_role-agr_name }' aborted: CSV contains invalid org row(s) listed above. Fix CSV and retry.|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
     DATA: lv_heal_read_err TYPE string,
           lv_kept_heal2    TYPE string.
     CLEAR: ls_res, lt_pt1251, lt_pt1250, lt_pt1252, lt_active_vars,
@@ -1871,11 +1926,13 @@ FORM process_repair_only.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group          = ls_role-agr_name
+          chk_setting             = space
           no_dialog               = 'X'
         EXCEPTIONS
           foreign_lock            = 1
-          transport_check_problem = 2
-          OTHERS                  = 3.
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -2574,11 +2631,13 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
         activity_group          = iv_role
+        chk_setting             = space
         no_dialog               = 'X'
       EXCEPTIONS
         foreign_lock            = 1
-        transport_check_problem = 2
-        OTHERS                  = 3.
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
 
     IF sy-subrc <> 0.
       ev_enq_ok   = abap_false.
@@ -2635,6 +2694,12 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
     ENDIF.
 
     IF ev_save_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -2644,12 +2709,6 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
     ENDIF.
 
     IF ev_save_err IS INITIAL.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = iv_role
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ELSE.
       ROLLBACK WORK.
@@ -2657,7 +2716,7 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
     ENDIF.
   ENDIF.
 
-  " 3. Crucial: Always DEQUEUE before SUPRN_DARK_MANIPULATE_PROFILE
+  " 3. Clear PRGN_AUTH enqueue cache after COMMIT/ROLLBACK drops _scope = '2' lock
   IF iv_already_enq = abap_true
      OR iv_save_1251 = abap_true OR iv_save_1250 = abap_true OR iv_save_1252 = abap_true.
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -2671,63 +2730,84 @@ FORM save_and_generate_role USING    iv_role        TYPE agr_name
     RETURN.
   ENDIF.
 
-  " 4. Dark Profile Generation (fill_fields_with_star controlled by p_star)
+  " 4. Dark Profile Generation wrapped with ENQUEUE(chk_setting = space) / DEQUEUE
   IF iv_genprf = abap_true.
-    CLEAR lt_bapiret.
-    CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
-        activity_group        = iv_role
-        fill_orgs_with_star   = space
-        fill_fields_with_star = p_star
-        no_dialog             = 'X'
-        rebuild_auth_data     = space
-        generate_profile      = 'X'
-      IMPORTING
-        return                = lt_bapiret
+        activity_group          = iv_role
+        chk_setting             = space
+        no_dialog               = 'X'
       EXCEPTIONS
-        open_auths                     = 1
-        no_auth_for_gen                = 2
-        no_auths                       = 3
-        too_many_auths                 = 4
-        error_when_generating_profile  = 5
-        no_auth_for_auth_maint         = 6
-        no_auth_for_role_change        = 7
-        no_auth_for_prof_creation      = 8
-        error_message                  = 9
-        OTHERS                         = 10.
-    ev_gen_subrc = sy-subrc.
-
-    LOOP AT lt_bapiret INTO DATA(ls_ret) WHERE type CA 'EAX'.
-      IF ev_gen_err IS INITIAL.
-        ev_gen_err = ls_ret-message.
-      ELSE.
-        ev_gen_err = |{ ev_gen_err }; { ls_ret-message }|.
-      ENDIF.
-    ENDLOOP.
-
-    IF ev_gen_subrc <> 0 AND ev_gen_err IS INITIAL.
-      IF sy-msgid IS NOT INITIAL.
-        MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
-          WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_gen_err.
-      ENDIF.
-      IF ev_gen_err IS INITIAL.
-        ev_gen_err = SWITCH #( ev_gen_subrc
-          WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
-          WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
-          WHEN 3 THEN 'No authorization data found'
-          WHEN 4 THEN 'Too many authorizations for profile'
-          WHEN 6 THEN 'Missing authorization to fill open auth values with "*" (S_USER_VAL)'
-          WHEN 7 THEN 'Missing role change authorization (S_USER_AGR)'
-          WHEN 8 THEN 'Missing profile creation authorization (S_USER_PRO)'
-          ELSE |Profile generation failed (sy-subrc = { ev_gen_subrc })| ).
-      ENDIF.
-    ENDIF.
-
-    IF ev_gen_subrc = 0 AND ev_gen_err IS INITIAL.
-      COMMIT WORK AND WAIT.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
+    IF sy-subrc <> 0.
+      ev_gen_subrc = sy-subrc.
+      ev_gen_err   = |Role '{ iv_role }' is locked or cannot be enqueued for profile generation (sy-subrc = { sy-subrc }).|.
     ELSE.
-      ROLLBACK WORK.
-      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      CLEAR lt_bapiret.
+      CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+        EXPORTING
+          activity_group        = iv_role
+          fill_orgs_with_star   = space
+          fill_fields_with_star = p_star
+          no_dialog             = 'X'
+          rebuild_auth_data     = space
+          generate_profile      = 'X'
+        IMPORTING
+          return                = lt_bapiret
+        EXCEPTIONS
+          open_auths                     = 1
+          no_auth_for_gen                = 2
+          no_auths                       = 3
+          too_many_auths                 = 4
+          error_when_generating_profile  = 5
+          no_auth_for_auth_maint         = 6
+          no_auth_for_role_change        = 7
+          no_auth_for_prof_creation      = 8
+          error_message                  = 9
+          OTHERS                         = 10.
+      ev_gen_subrc = sy-subrc.
+
+      LOOP AT lt_bapiret INTO DATA(ls_ret) WHERE type CA 'EAX'.
+        IF ev_gen_err IS INITIAL.
+          ev_gen_err = ls_ret-message.
+        ELSE.
+          ev_gen_err = |{ ev_gen_err }; { ls_ret-message }|.
+        ENDIF.
+      ENDLOOP.
+
+      IF ev_gen_subrc <> 0 AND ev_gen_err IS INITIAL.
+        IF sy-msgid IS NOT INITIAL.
+          MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
+            WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO ev_gen_err.
+        ENDIF.
+        IF ev_gen_err IS INITIAL.
+          ev_gen_err = SWITCH #( ev_gen_subrc
+            WHEN 1 THEN 'Open/unmaintained authorizations or org levels'
+            WHEN 2 THEN 'Missing profile generation authorization (S_USER_PRO)'
+            WHEN 3 THEN 'No authorization data found'
+            WHEN 4 THEN 'Too many authorizations for profile'
+            WHEN 6 THEN 'Missing authorization to fill open auth values with "*" (S_USER_VAL)'
+            WHEN 7 THEN 'Missing role change authorization (S_USER_AGR)'
+            WHEN 8 THEN 'Missing profile creation authorization (S_USER_PRO)'
+            ELSE |Profile generation failed (sy-subrc = { ev_gen_subrc })| ).
+        ENDIF.
+      ENDIF.
+
+      IF ev_gen_subrc = 0 AND ev_gen_err IS INITIAL.
+        COMMIT WORK AND WAIT.
+      ELSE.
+        ROLLBACK WORK.
+        CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      ENDIF.
+
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+        EXPORTING
+          activity_group = iv_role
+        EXCEPTIONS
+          OTHERS         = 0.
     ENDIF.
 
     CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
@@ -2794,11 +2874,13 @@ FORM heal_parent_master_role USING    iv_parent_role TYPE agr_name
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
         activity_group          = iv_parent_role
+        chk_setting             = space
         no_dialog               = 'X'
       EXCEPTIONS
         foreign_lock            = 1
-        transport_check_problem = 2
-        OTHERS                  = 3.
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       ev_error = |Parent role '{ iv_parent_role }' is locked or cannot be enqueued (sy-subrc = { sy-subrc }).|.
       RETURN.

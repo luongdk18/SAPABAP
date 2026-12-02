@@ -138,6 +138,22 @@ AT SELECTION-SCREEN ON p_file.
 *----------------------------------------------------------------------*
 START-OF-SELECTION.
   PERFORM check_authority.
+  IF p_test = abap_false.
+    CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+      EXCEPTIONS
+        no_automatic_recording  = 1
+        automatic_recording     = 2
+        no_changes_allowed      = 3
+        no_transport_allowed    = 4
+        no_solman_rfc_available = 5
+        rfc_error               = 6
+        OTHERS                  = 7.
+    IF sy-subrc = 3.
+      MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'E'.
+    ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+      MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'E'.
+    ENDIF.
+  ENDIF.
   PERFORM load_usorg_mapping.
   PERFORM upload_and_parse_file.
   PERFORM aggregate_input_data.
@@ -566,43 +582,77 @@ FORM aggregate_input_data.
       lv_high_str = condense( lv_high_str ).
     ENDIF.
 
+    " Re-normalize empty-quote literal after formula stripping or inline range split
+    IF lv_low_str = '''''' OR lv_low_str = ''' '''.
+      lv_low_str = ''' '''.
+    ENDIF.
+    IF lv_high_str = '''''' OR lv_high_str = ''' '''.
+      lv_high_str = ''' '''.
+    ENDIF.
+
     " Skip genuinely blank CSV value rows (avoid wiping existing activities in Sync mode)
     IF lv_low_str IS INITIAL AND lv_high_str IS INITIAL.
       CONTINUE.
     ENDIF.
 
-    " Strict pre-validation for ACTVT field: uppercase, zero-pad 1-digit numbers (Excel strips '0'), max 2 chars
-    IF lv_field = 'ACTVT'.
-      TRANSLATE lv_low_str  TO UPPER CASE.
+    " Uppercase non-quoted activity values across ALL supported activity fields (ACTVT, PS_ACTVT, etc.)
+    IF lv_low_str IS NOT INITIAL AND lv_low_str <> ''' '''.
+      TRANSLATE lv_low_str TO UPPER CASE.
+    ENDIF.
+    IF lv_high_str IS NOT INITIAL AND lv_high_str <> ''' '''.
       TRANSLATE lv_high_str TO UPPER CASE.
+    ENDIF.
+
+    " ACTVT / PS_ACTVT normalization: zero-pad 1-digit numbers (Excel strips leading '0') and enforce max 2 chars
+    IF lv_field = 'ACTVT' OR lv_field = 'PS_ACTVT'.
       IF strlen( lv_low_str ) = 1 AND lv_low_str CO '0123456789'.
         lv_low_str = |0{ lv_low_str }|.
       ENDIF.
       IF strlen( lv_high_str ) = 1 AND lv_high_str CO '0123456789'.
         lv_high_str = |0{ lv_high_str }|.
       ENDIF.
-      IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
-         OR strlen( lv_low_str ) > 2
-         OR strlen( lv_high_str ) > 2
-         OR ( lv_high_str IS NOT INITIAL
-              AND ( lv_low_str IS INITIAL
-                    OR lv_low_str CA '*+'
-                    OR lv_high_str CA '*+'
-                    OR lv_low_str > lv_high_str ) ).
-        DATA(lv_bad_rng) = COND string(
+      IF ( lv_low_str <> ''' ''' AND strlen( lv_low_str ) > 2 )
+         OR ( lv_high_str IS NOT INITIAL AND lv_high_str <> ''' ''' AND strlen( lv_high_str ) > 2 ).
+        DATA(lv_bad_act_len) = COND string(
           WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
           ELSE lv_low_str ).
-        DATA(lv_act_key) = |{ lv_fld_str }={ lv_bad_rng }|.
-        READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_act_key TRANSPORTING NO FIELDS.
+        DATA(lv_act_len_key) = |{ lv_fld_str }={ lv_bad_act_len }|.
+        READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_act_len_key TRANSPORTING NO FIELDS.
         IF sy-subrc <> 0.
           APPEND VALUE ty_invalid_item(
             agr_name = lv_role_raw
-            item     = lv_act_key
-            reason   = |Invalid ACTVT value/range '{ lv_bad_rng }' (max 2 chars; wildcards cannot be used in ranges; '*' cannot have upper bound).|
+            item     = lv_act_len_key
+            reason   = |Invalid { lv_field } length '{ lv_bad_act_len }' (max 2 chars).|
           ) TO gt_invalid_items.
         ENDIF.
         CONTINUE.
       ENDIF.
+    ENDIF.
+
+    " Generic range-integrity validation for ALL activity fields (ACTVT, PS_ACTVT, etc.)
+    DATA(lv_act_lo_cmp) = COND string( WHEN lv_low_str  = ''' ''' THEN ` ` ELSE lv_low_str ).
+    DATA(lv_act_hi_cmp) = COND string( WHEN lv_high_str = ''' ''' THEN ` ` ELSE lv_high_str ).
+    IF ( lv_low_str = '*' AND lv_high_str IS NOT INITIAL )
+       OR ( lv_high_str IS NOT INITIAL
+            AND ( lv_low_str IS INITIAL
+                  OR lv_low_str CA '*+'
+                  OR lv_high_str CA '*+'
+                  OR lv_low_str CS ' - '
+                  OR lv_high_str CS ' - '
+                  OR lv_act_lo_cmp > lv_act_hi_cmp ) ).
+      DATA(lv_bad_rng) = COND string(
+        WHEN lv_high_str IS NOT INITIAL THEN |{ lv_low_str }-{ lv_high_str }|
+        ELSE lv_low_str ).
+      DATA(lv_act_key) = |{ lv_fld_str }={ lv_bad_rng }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_act_key TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_act_key
+          reason   = |Invalid value/range '{ lv_bad_rng }' for { lv_fld_str } (low/high invalid or wildcard in range).|
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
     ENDIF.
 
     IF strlen( lv_low_str ) > 40 OR strlen( lv_high_str ) > 40.
@@ -717,6 +767,17 @@ FORM process_activity_update.
   ENDLOOP.
 
   LOOP AT gt_roles INTO DATA(ls_role).
+    " Atomic per-role safety: block updating any role that had invalid CSV row(s)
+    IF line_exists( gt_invalid_items[ agr_name = ls_role-agr_name ] ).
+      CLEAR ls_res.
+      ls_res-status        = gc_status_err.
+      ls_res-action        = 'SKIPPED'.
+      ls_res-agr_name      = ls_role-agr_name.
+      ls_res-file_item_cnt = ls_role-item_cnt.
+      ls_res-message       = |Role '{ ls_role-agr_name }' aborted: CSV contains invalid row(s) listed above. Fix CSV and retry.|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
     CLEAR: ls_res, lt_pt1250, lt_pt1251, lt_bapiret,
            lv_agr_chk, lv_parent_chk, lt_obj_auth, lt_active_1250,
            lt_flds, lt_obj_all, lt_matched_objs, lt_seen_vals, lt_seen_upd_objs,
@@ -793,11 +854,13 @@ FORM process_activity_update.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group          = ls_role-agr_name
+          chk_setting             = space
           no_dialog               = 'X'
         EXCEPTIONS
           foreign_lock            = 1
-          transport_check_problem = 2
-          OTHERS                  = 3.
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -944,12 +1007,15 @@ FORM process_activity_update.
         IF NOT line_exists( lt_active_1250[ object = ls_pt-object auth = ls_pt-auth ] ).
           CONTINUE.
         ENDIF.
-        " Protect sensitive Basis/Security objects from bulk ACTVT overwrite
-        IF lv_target_field = 'ACTVT'
-           AND ( ls_pt-object = 'S_RFC' OR ls_pt-object = 'S_GUI'
-                 OR ls_pt-object = 'S_TABU_DIS' OR ls_pt-object = 'S_TABU_NAM'
-                 OR ls_pt-object = 'S_DEVELOP' OR ls_pt-object = 'S_DATASET'
-                 OR ls_pt-object CP 'S_USER_*' ).
+        " Protect sensitive Basis/Security objects from bulk field overwrite (ALL fields, not just ACTVT)
+        IF ls_pt-object = 'S_RFC'      OR ls_pt-object = 'S_RFCACL'
+           OR ls_pt-object = 'S_RFC_ADM'  OR ls_pt-object = 'S_GUI'
+           OR ls_pt-object = 'S_TABU_DIS' OR ls_pt-object = 'S_TABU_NAM'
+           OR ls_pt-object = 'S_TABU_LIN' OR ls_pt-object = 'S_DEVELOP'
+           OR ls_pt-object = 'S_DATASET'  OR ls_pt-object = 'S_TRANSPRT'
+           OR ls_pt-object = 'S_RZL_ADM'  OR ls_pt-object = 'S_C_FUNCT'
+           OR ls_pt-object = 'S_ICF_ADM'  OR ls_pt-object = 'S_DBCON'
+           OR ls_pt-object CP 'S_USER_*'.
           IF NOT line_exists( lt_seen_basis[ table_line = ls_pt-object ] ).
             INSERT ls_pt-object INTO TABLE lt_seen_basis.
             lv_basis_skipped = lv_basis_skipped + 1.
@@ -1350,7 +1416,7 @@ FORM process_activity_update.
                   ls_res-action  = 'WARNING'.
                   ls_res-message = |Field '{ lv_flds_str }' matched. Profile warning: { lv_gen_err } { lv_chk_msg }|.
                 ELSEIF lv_chk_color = 'GREEN'.
-                  ls_res-status  = COND #( WHEN lv_tech_skipped > 0 OR lv_org_skipped IS NOT INITIAL
+                  ls_res-status  = COND #( WHEN lv_tech_skipped > 0 OR lv_basis_skipped > 0 OR lv_org_skipped IS NOT INITIAL
                                            THEN gc_status_warn ELSE gc_status_ok ).
                   ls_res-message = |Field '{ lv_flds_str }' matched; regenerated Profile '{ ls_res-profile }' is GREEN.|.
                 ELSE.
@@ -1460,6 +1526,12 @@ FORM process_activity_update.
     ENDIF.
 
     IF lv_save_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = ls_role-agr_name
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -1469,12 +1541,6 @@ FORM process_activity_update.
     ENDIF.
 
     IF lv_save_err IS INITIAL.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = ls_role-agr_name
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ELSE.
       ROLLBACK WORK.
@@ -1678,6 +1744,33 @@ FORM gen_and_check_role_profile USING    iv_role      TYPE agr_name
   DATA: lt_bapiret TYPE STANDARD TABLE OF bapiret2.
   CLEAR: ev_gen_subrc, ev_gen_err, ev_profile, ev_chk_color, ev_chk_msg, lt_bapiret.
 
+  " Acquire lock before SUPRN_DARK_MANIPULATE_PROFILE (matching SAP PRGN_AUTO_GENERATE_PROFILE_NEW)
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group          = iv_role
+      chk_setting             = space
+      no_dialog               = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    ev_gen_subrc = sy-subrc.
+    ev_gen_err   = |Role '{ iv_role }' is locked or cannot be enqueued for profile generation (sy-subrc = { sy-subrc }).|.
+    SELECT SINGLE profile FROM agr_1016 INTO @ev_profile
+      WHERE agr_name = @iv_role.
+    CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+      EXPORTING
+        activity_group = iv_role
+      IMPORTING
+        message_text   = ev_chk_msg
+        led_color      = ev_chk_color
+      EXCEPTIONS
+        OTHERS         = 1.
+    RETURN.
+  ENDIF.
+
   CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
     EXPORTING
       activity_group        = iv_role
@@ -1732,6 +1825,12 @@ FORM gen_and_check_role_profile USING    iv_role      TYPE agr_name
     ROLLBACK WORK.
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
   ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = iv_role
+    EXCEPTIONS
+      OTHERS         = 0.
 
   SELECT SINGLE profile FROM agr_1016 INTO @ev_profile
     WHERE agr_name = @iv_role.

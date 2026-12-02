@@ -28,8 +28,9 @@ Never write OpenSQL `UPDATE`, `INSERT INTO`, `DELETE FROM`, or `MODIFY` against 
 - **Behavior**: Sets role description on `line = '00000'`, writes change documents (`PRGN_CHANGEDOCUMENT_WRITE`), and automatically strips obsolete comments (`line > '00000'`).
 
 ```abap
-DATA: lt_texts TYPE STANDARD TABLE OF agr_texts.
-CLEAR lt_texts.
+DATA: lt_texts TYPE STANDARD TABLE OF agr_texts,
+      lt_ret   TYPE STANDARD TABLE OF bapiret2.
+CLEAR: lt_texts, lt_ret.
 APPEND VALUE agr_texts(
   spras = sy-langu
   line  = '00000'
@@ -42,8 +43,9 @@ CALL FUNCTION 'PRGN_RFC_CHANGE_TEXTS'
     no_dialog      = 'X'
   TABLES
     texts          = lt_texts
+    return         = lt_ret
   EXCEPTIONS
-    OTHERS         = 0.
+    OTHERS         = 1.
 ```
 
 ---
@@ -124,10 +126,20 @@ COMMIT WORK AND WAIT.
 ---
 
 ### 4. Role Hierarchy & Derivation
-- **FMs**: `PRGN_RFC_CREATE_DERIVATION`, `PRGN_STRU_SAVE_DEFINITION`
+- **FMs**: `PRGN_RFC_CREATE_DERIVATION`, `PRGN_RFC_DELETE_DERIVATION`
 - **Replaces**: `UPDATE agr_define SET parent_agr = ...`
 
 ```abap
+" Remove existing parent derivation before reparenting (if needed)
+CALL FUNCTION 'PRGN_RFC_DELETE_DERIVATION'
+  EXPORTING
+    role      = lv_derived_role
+    no_dialog = 'X'
+  TABLES
+    return    = lt_bapiret
+  EXCEPTIONS
+    OTHERS    = 1.
+
 " Inherit authorizations and establish parent link
 CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
   EXPORTING
@@ -140,45 +152,63 @@ CALL FUNCTION 'PRGN_RFC_CREATE_DERIVATION'
     derivation_ok   = lv_drv_ok
     adjust_auths_ok = lv_adj_ok
   TABLES
-    return          = lt_bapiret.
-
-" Reparenting existing role via PRGN_STRU_SAVE_DEFINITION
-DATA: lt_def TYPE STANDARD TABLE OF agr_define.
-APPEND VALUE agr_define(
-  agr_name   = lv_derived_role
-  parent_agr = lv_master_role
-) TO lt_def.
-
-CALL FUNCTION 'PRGN_STRU_SAVE_DEFINITION'
-  EXPORTING
-    enqueue        = 'X'
-    message_output = space
-  TABLES
-    i_definition   = lt_def
-    return         = lt_bapiret.
+    return          = lt_bapiret
+  EXCEPTIONS
+    OTHERS          = 1.
 ```
 
 ---
 
-### 5. Profile Compilation & Generation
-- **FM**: `SUPRN_DARK_MANIPULATE_PROFILE`
+### 5. SU24 Merge & Profile Compilation / Generation
+- **FMs**: `SUPRN_AUTH_DATA_IN_EXP_MODE` (for SU24 merge `'M'`, avoiding SAP `LSUPRNF25` `check_state_save` stale `t_au_fld` false `rc = 6` bug in `SUPRN_DARK_MANIPULATE_PROFILE`), `SUPRN_DARK_MANIPULATE_PROFILE` (for `*` filling & profile compile with `rebuild_auth_data = space`).
 
 ```abap
-" Note: Ensure role is dequeued before calling SUPRN_DARK_MANIPULATE_PROFILE
-CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+" Wrap SUPRN_DARK_MANIPULATE_PROFILE with ENQUEUE (chk_setting = space) / DEQUEUE
+" (matching SAP standard PRGN_AUTO_GENERATE_PROFILE_NEW; see AGENTS.md §3.1)
+CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
   EXPORTING
-    activity_group        = iv_agr_name
-    fill_orgs_with_star   = space
-    fill_fields_with_star = space
-    no_dialog             = 'X'
-    rebuild_auth_data     = space
-    generate_profile      = 'X'
-  IMPORTING
-    return                = lt_bapiret
+    activity_group = iv_agr_name
+    chk_setting    = space
+    no_dialog      = 'X'
   EXCEPTIONS
-    OTHERS                = 1.
-
-COMMIT WORK AND WAIT.
+    foreign_lock            = 1
+    system_error            = 2
+    transport_check_problem = 3
+    OTHERS                  = 4.
+IF sy-subrc = 0.
+  CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+    EXPORTING
+      activity_group        = iv_agr_name
+      fill_orgs_with_star   = space
+      fill_fields_with_star = p_star
+      no_dialog             = 'X'
+      rebuild_auth_data     = space
+      generate_profile      = 'X'
+    IMPORTING
+      return                = lt_bapiret
+    EXCEPTIONS
+      open_auths                    = 1
+      no_auth_for_gen               = 2
+      no_auths                      = 3
+      too_many_auths                = 4
+      error_when_generating_profile = 5
+      no_auth_for_auth_maint        = 6
+      no_auth_for_role_change       = 7
+      no_auth_for_prof_creation     = 8
+      error_message                 = 9
+      OTHERS                        = 10.
+  IF sy-subrc = 0.
+    COMMIT WORK AND WAIT.
+  ELSE.
+    ROLLBACK WORK.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  ENDIF.
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = iv_agr_name
+    EXCEPTIONS
+      OTHERS         = 0.
+ENDIF.
 
 " Check profile compilation status
 DATA: lv_color TYPE char10,
@@ -199,12 +229,13 @@ CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
 
 ```abap
 " Dynamic password generation
-DATA: lv_password TYPE bapipwd.
+DATA: lv_gen_pwd TYPE bapipwd-bapipwd.
 CALL FUNCTION 'SUSR_GENERATE_PASSWORD'
-  EXPORTING
-    pwdlen = 10
   IMPORTING
-    pwd    = lv_password.
+    password        = lv_gen_pwd
+  EXCEPTIONS
+    generator_error = 1
+    OTHERS          = 2.
 
 " Role Assignment
 CALL FUNCTION 'BAPI_USER_ACTGROUPS_ASSIGN'

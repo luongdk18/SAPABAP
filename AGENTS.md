@@ -44,14 +44,14 @@ All business logic involving users, roles, authorizations, organizational levels
 | Business Requirement | Standard Function Module / BAPI | Replaces OpenSQL |
 | :--- | :--- | :--- |
 | **Role Descriptions & Texts** | `PRGN_RFC_CHANGE_TEXTS` | `UPDATE agr_texts`, `DELETE FROM agr_texts` |
-| **Role Inheritance & Definition** | `PRGN_STRU_SAVE_DEFINITION`, `PRGN_RFC_CREATE_DERIVATION` | `UPDATE agr_define SET parent_agr = ...` |
+| **Role Inheritance & Definition** | `PRGN_RFC_CREATE_DERIVATION`, `PRGN_RFC_DELETE_DERIVATION` | `UPDATE agr_define SET parent_agr = ...` |
 | **Authorization Objects & Fields** | `PRGN_1251_READ_FIELD_VALUES`<br>`PRGN_1251_SAVE_FIELD_VALUES` | `UPDATE agr_1251`, `MODIFY agr_1251` |
 | **Organizational Levels** | `PRGN_1252_READ_ORG_LEVELS`<br>`PRGN_1252_SAVE_ORG_LEVELS` | `UPDATE agr_1252 SET low = ...` |
 | **Create Single/Composite Roles** | `PRGN_RFC_CREATE_AGR_MULTIPLE` | `INSERT INTO agr_define` |
-| **Assign Single Roles to Composite** | `PRGN_RFC_ADD_ACTGROUPS` | `INSERT INTO agr_agrs` |
-| **Generate Authorization Profile** | `SUPRN_DARK_MANIPULATE_PROFILE` | Manual profile DB generation |
+| **Assign Single Roles to Composite** | `PRGN_RFC_ADD_AGRS_TO_COLL_AGR`, `PRGN_RFC_DEL_AGRS_IN_COLL_AGR` | `INSERT/DELETE agr_agrs` |
+| **SU24 Auth Merge & Profile Gen** | `SUPRN_AUTH_DATA_IN_EXP_MODE` (merge `'M'`), `SUPRN_DARK_MANIPULATE_PROFILE` (`rebuild_auth_data = space`) | Manual merge / profile DB generation |
 | **Commit PFCG Changes** | `PRGN_UPDATE_DATABASE` + `COMMIT WORK AND WAIT` | Raw DB commit |
-| **Role Timestamp & Invalidation** | `PRGN_SET_ACTGROUP_TIMESTAMP` | Direct timestamp update |
+| **Role Timestamp & Invalidation** | `PRGN_SET_ACTGROUP_TIMESTAMP`, `PRGN_SET_MENU_TIMESTAMP`, `PRGN_SET_PROFILE_TIMESTAMP` | Direct timestamp update |
 | **User Creation & Maintenance** | `BAPI_USER_CREATE1`, `BAPI_USER_CHANGE` | `INSERT/UPDATE USR02`, `USR21` |
 | **User Role Assignment** | `BAPI_USER_ACTGROUPS_ASSIGN` | `INSERT/UPDATE AGR_USERS` |
 | **Password Generation** | `SUSR_GENERATE_PASSWORD` | Hardcoded or direct password hash |
@@ -61,8 +61,8 @@ All business logic involving users, roles, authorizations, organizational levels
 ## 🔒 3. Transaction Lifecycle Best Practices
 
 1. **Locking (Enqueue / Dequeue)**:
-   - For role authorization manipulation, enqueue the role using `PRGN_ACTIVITY_GROUP_ENQUEUE` if modifying multiple structures.
-   - **Crucial**: Always call `PRGN_ACTIVITY_GROUP_DEQUEUE` **before** calling `SUPRN_DARK_MANIPULATE_PROFILE` because profile generation manages its own lock lifecycle.
+   - For role authorization manipulation, enqueue the role using `PRGN_ACTIVITY_GROUP_ENQUEUE` with `chk_setting = space` (avoiding spurious SCC4/TR recording on read-only/unchanged roles; enforce SCC4 changeability upfront via `PRGN_CHK_CLIENT_CUST_SETTING`).
+   - **Important**: Always call `PRGN_ACTIVITY_GROUP_DEQUEUE` before invoking `PRGN_RFC_*` FMs (which acquire their own lock) and after any `PRGN_UPDATE_DATABASE` / `COMMIT WORK` (which releases `_scope = '2'` locks at the kernel level). For `SUPRN_DARK_MANIPULATE_PROFILE`, wrap it with `PRGN_ACTIVITY_GROUP_ENQUEUE( chk_setting = space )` before and `PRGN_ACTIVITY_GROUP_DEQUEUE` after (matching SAP's standard `PRGN_AUTO_GENERATE_PROFILE_NEW`).
 2. **Database Updates**:
    - Always call `PRGN_UPDATE_DATABASE` followed by `COMMIT WORK AND WAIT` after PFCG save FMs (`PRGN_1250_SAVE_AUTH_DATA`, `PRGN_1251_SAVE_FIELD_VALUES`, `PRGN_1252_SAVE_ORG_LEVELS`).
    - For BAPIs (`BAPI_USER_*`), always call `BAPI_TRANSACTION_COMMIT` with `WAIT = 'X'`.

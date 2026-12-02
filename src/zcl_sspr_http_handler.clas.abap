@@ -362,119 +362,79 @@ CLASS ZCL_SSPR_HTTP_HANDLER IMPLEMENTATION.
       ENDIF.
     ENDIF.
 
-    " 3. Protection check: Never allow SSPR on critical system/admin/SAP_ALL accounts
+    " 3-7. Evaluate eligibility uniformly (anti-enumeration + rate-limit accounting on all attempts)
+    DATA(lv_is_eligible) = abap_true.
     IF me->is_protected_account( lv_username ) = abap_true.
-      me->render_message_page(
-        server    = server
-        title     = 'Unavailable'
-        type      = 'error'
-        heading   = 'Self-Service Unavailable'
-        message   = |Account { lv_username } is not eligible for self-service.|
-        detail    = 'Only active standard dialog users within their validity period are permitted to use self-service. Please contact the IT Service Desk.'
-        show_home = abap_true ).
-      RETURN.
+      lv_is_eligible = abap_false.
+    ELSE.
+      me->get_user_email_and_name(
+        EXPORTING bname           = lv_username
+        IMPORTING email           = lv_user_email
+                  fullname        = lv_fullname
+                  user_found      = lv_user_found
+                  is_dialog       = lv_is_dialog
+                  is_locked       = lv_is_locked
+                  is_admin_locked = lv_admin_locked
+                  is_expired      = lv_is_expired
+                  is_no_pwd       = lv_is_no_pwd ).
+
+      CONDENSE lv_user_email NO-GAPS.
+      IF lv_user_found = abap_false
+         OR lv_is_dialog = abap_false
+         OR lv_is_expired = abap_true
+         OR ( lv_action_type = 'RESET_PWD' AND lv_is_no_pwd = abap_true )
+         OR lv_admin_locked = abap_true
+         OR ( lv_action_type = 'UNLOCK' AND lv_is_locked = abap_false )
+         OR lv_user_email IS INITIAL.
+        lv_is_eligible = abap_false.
+      ENDIF.
     ENDIF.
 
-    " 4. Strict verification of User Master in SAP
-    me->get_user_email_and_name(
-      EXPORTING bname           = lv_username
-      IMPORTING email           = lv_user_email
-                fullname        = lv_fullname
-                user_found      = lv_user_found
-                is_dialog       = lv_is_dialog
-                is_locked       = lv_is_locked
-                is_admin_locked = lv_admin_locked
-                is_expired      = lv_is_expired
-                is_no_pwd       = lv_is_no_pwd ).
-
-    IF lv_user_found = abap_false.
-      me->render_message_page(
-        server    = server
-        title     = 'Not Found'
-        type      = 'error'
-        heading   = 'User Not Found'
-        message   = |SAP username { lv_username } does not exist.|
-        detail    = 'Please check your username or contact the IT Service Desk.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    IF lv_is_dialog = abap_false OR lv_is_expired = abap_true.
-      me->render_message_page(
-        server    = server
-        title     = 'Unavailable'
-        type      = 'error'
-        heading   = 'Self-Service Unavailable'
-        message   = |Account { lv_username } is not eligible for self-service.|
-        detail    = 'Only active standard dialog users within their validity period are permitted to use self-service. Please contact the IT Service Desk.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    " 4b. Block password reset for SSO-only accounts (deactivated password)
-    IF lv_action_type = 'RESET_PWD' AND lv_is_no_pwd = abap_true.
-      me->render_message_page(
-        server    = server
-        title     = 'Password Disabled'
-        type      = 'error'
-        heading   = 'Password Logon Disabled'
-        message   = |Account { lv_username } uses Single Sign-On (password logon is deactivated).|
-        detail    = 'Please sign in with your corporate SSO credentials or contact the IT Service Desk.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    " 5. Block accounts locked by an administrator (H1: only wrong-password locks allowed)
-    IF lv_admin_locked = abap_true.
-      me->render_message_page(
-        server    = server
-        title     = 'Account Locked by Administrator'
-        type      = 'error'
-        heading   = 'Administrator Lock Active'
-        message   = |Account { lv_username } has been locked by an administrator and cannot be unlocked via self-service.|
-        detail    = 'Please contact the IT Service Desk for authorization to reactivate your account.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    " 6. Strict check for UNLOCK: User must actually be locked due to failed logon attempts
-    IF lv_action_type = 'UNLOCK' AND lv_is_locked = abap_false.
-      me->render_message_page(
-        server    = server
-        title     = 'Account Active'
-        type      = 'info'
-        heading   = 'Account Not Locked'
-        message   = |Account { lv_username } is active and not locked.|
-        detail    = 'If you cannot sign in, please choose Reset Password.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    " 7. Check if user has email maintained
-    CONDENSE lv_user_email NO-GAPS.
-    IF lv_user_email IS INITIAL.
-      me->render_message_page(
-        server    = server
-        title     = 'No Email'
-        type      = 'error'
-        heading   = 'No Email Configured'
-        message   = |User { lv_username } does not have an email address configured in SAP.|
-        detail    = 'Please contact the IT Service Desk to maintain your corporate email in transaction SU01.'
-        show_home = abap_true ).
-      RETURN.
-    ENDIF.
-
-    " 8. Generate 256-bit CSPRNG Token and store only its SHA-256 hash (H2 & H3)
+    " 8. Generate 256-bit CSPRNG Token and store only its SHA-256 hash (uniform crypto timing)
     lv_token = me->generate_secure_token( ).
     lv_token_hash = me->hash_token( lv_token ).
 
     IF lv_token IS INITIAL OR lv_token_hash IS INITIAL.
       me->render_message_page(
+        server      = server
+        title       = 'Error'
+        type        = 'error'
+        heading     = 'Service Temporarily Unavailable'
+        message     = 'Could not generate a cryptographic security token. Please try again later.'
+        show_home   = abap_true
+        status_code = 500 ).
+      RETURN.
+    ENDIF.
+
+    " Record ineligible/rejected attempts as INVALID so per-user & per-IP rate limits cannot be bypassed
+    " and return the exact same uniform response to eliminate unauthenticated account enumeration
+    IF lv_is_eligible = abap_false.
+      CLEAR ls_token_rec.
+      ls_token_rec-mandt        = sy-mandt.
+      ls_token_rec-token        = lv_token_hash.
+      ls_token_rec-bname        = lv_username.
+      ls_token_rec-email        = space.
+      ls_token_rec-action_type  = lv_action_type.
+      ls_token_rec-status       = 'INVALID'.
+      ls_token_rec-created_date = sy-datum.
+      ls_token_rec-created_time = sy-uzeit.
+      ls_token_rec-expires_date = sy-datum.
+      ls_token_rec-expires_time = sy-uzeit.
+      ls_token_rec-ip_address   = lv_client_ip.
+      ls_token_rec-attempts     = 0.
+      INSERT zsspr_tokens FROM @ls_token_rec.
+      IF sy-subrc = 0.
+        COMMIT WORK AND WAIT.
+      ELSE.
+        ROLLBACK WORK.
+      ENDIF.
+      me->render_message_page(
         server    = server
-        title     = 'Error'
-        type      = 'error'
-        heading   = 'Service Temporarily Unavailable'
-        message   = 'Could not generate a cryptographic security token. Please try again later.'
+        title     = 'Request Processed'
+        type      = 'success'
+        heading   = 'Request Processed'
+        message   = 'If the account is eligible for self-service and has a registered corporate email, a verification link has been sent.'
+        detail    = 'Please check your inbox (and spam folder). The security link expires in 15 minutes. If you do not receive an email, please contact the IT Service Desk.'
         show_home = abap_true ).
       RETURN.
     ENDIF.
@@ -588,15 +548,14 @@ CLASS ZCL_SSPR_HTTP_HANDLER IMPLEMENTATION.
       RETURN.
     ENDIF.
 
-    DATA(lv_masked) = me->mask_email( lv_user_email ).
-
+    " Return uniform non-enumerating message (do not disclose masked email address)
     me->render_message_page(
       server    = server
-      title     = 'Check Email'
+      title     = 'Request Processed'
       type      = 'success'
-      heading   = 'Verification Link Sent'
-      message   = |A verification link was sent to your registered corporate email ({ lv_masked }).|
-      detail    = 'Please check your inbox (and spam folder). The security link expires in 15 minutes.'
+      heading   = 'Request Processed'
+      message   = 'If the account is eligible for self-service and has a registered corporate email, a verification link has been sent.'
+      detail    = 'Please check your inbox (and spam folder). The security link expires in 15 minutes. If you do not receive an email, please contact the IT Service Desk.'
       show_home = abap_true ).
   ENDMETHOD.
 

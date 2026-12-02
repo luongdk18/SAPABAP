@@ -134,7 +134,8 @@ DATA: gt_missing_auth  TYPE tt_missing_auth,
       go_docking       TYPE REF TO cl_gui_docking_container,
       go_grid_roles    TYPE REF TO cl_gui_alv_grid,
       go_grid_auths    TYPE REF TO cl_gui_alv_grid,
-      gt_der_issues    TYPE string_table. " Derived roles skipped/failed during propagation (role + reason)
+      gt_der_issues    TYPE string_table, " Derived roles skipped/failed during propagation (role + reason)
+      gv_last_gen_err  TYPE string.       " Last profile generation error detail from SAP SUPRN/PRGN
 
 CONSTANTS: gc_icon_red    TYPE c LENGTH 12 VALUE '@0A@ [ERR]',
            gc_icon_green  TYPE c LENGTH 12 VALUE '@08@ [OK]',
@@ -651,6 +652,21 @@ FORM eval_auths_for_role USING pv_role TYPE agr_name.
       no_data_available = 1
       OTHERS            = 2.
 
+  " Check live PFCG profile status so ungenerated (YELLOW/RED) roles NEVER falsely display as [OK] GREEN
+  DATA: lv_ev_led_col TYPE char10,
+        lv_ev_led_msg TYPE char200,
+        lv_ev_led_noa TYPE char01.
+  CLEAR: lv_ev_led_col, lv_ev_led_msg, lv_ev_led_noa.
+  CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+    EXPORTING
+      activity_group        = pv_role
+    IMPORTING
+      message_text          = lv_ev_led_msg
+      led_color             = lv_ev_led_col
+      no_authorization_data = lv_ev_led_noa
+    EXCEPTIONS
+      OTHERS                = 1.
+
   " Flags must be cleared on every row and every authorization instance.
   " DATA ... VALUE is applied only once, so a match on an earlier object
   " would otherwise mark every following object as already assigned.
@@ -712,15 +728,22 @@ FORM eval_auths_for_role USING pv_role TYPE agr_name.
       ENDIF.
     ENDLOOP.
 
-    <ls_m>-is_in_role = lv_all_match.
-
-    IF <ls_m>-is_in_role = abap_true.
+    IF lv_all_match = abap_true AND lv_ev_led_col = 'GREEN'.
+      <ls_m>-is_in_role  = abap_true.
       <ls_m>-status      = gc_icon_green.
       <ls_m>-sel         = ' '.
-      <ls_m>-user_values = |Present in role { pv_role }|.
+      <ls_m>-user_values = |Present in role { pv_role } (Profile GREEN)|.
       APPEND VALUE lvc_s_styl( fieldname = 'SEL' style = cl_gui_alv_grid=>mc_style_disabled ) TO <ls_m>-cell_style.
       APPEND VALUE lvc_s_scol( fname = 'STATUS' color = VALUE #( col = 5 int = 1 ) ) TO <ls_m>-cell_color.
+    ELSEIF lv_all_match = abap_true.
+      " Auth exists in AGR_1251 but profile is NOT generated yet -> show WARN & allow re-running Add/Generate
+      <ls_m>-is_in_role  = abap_false.
+      <ls_m>-status      = gc_icon_yellow.
+      <ls_m>-user_values = |In role { pv_role } - profile NOT generated ({ lv_ev_led_col })|.
+      APPEND VALUE lvc_s_styl( fieldname = 'SEL' style = cl_gui_alv_grid=>mc_style_enabled ) TO <ls_m>-cell_style.
+      APPEND VALUE lvc_s_scol( fname = 'STATUS' color = VALUE #( col = 3 int = 1 ) ) TO <ls_m>-cell_color.
     ELSE.
+      <ls_m>-is_in_role  = abap_false.
       <ls_m>-status      = gc_icon_red.
       <ls_m>-user_values = |Missing in role { pv_role }|.
       APPEND VALUE lvc_s_styl( fieldname = 'SEL' style = cl_gui_alv_grid=>mc_style_enabled ) TO <ls_m>-cell_style.
@@ -1423,7 +1446,8 @@ FORM add_selected_auths_to_role.
   ENDLOOP.
 
   LOOP AT lt_sel_combos INTO DATA(ls_chk_cb).
-    IF ls_chk_cb-values IS INITIAL AND ls_chk_cb-org_fields IS INITIAL.
+    " Always verify object-level S_USER_VAL when no non-org fields will check OBJECT = ls_chk_cb-object
+    IF ls_chk_cb-values IS INITIAL.
       AUTHORITY-CHECK OBJECT 'S_USER_VAL'
         ID 'OBJECT'     FIELD ls_chk_cb-object
         ID 'AUTH_FIELD' DUMMY
@@ -1432,7 +1456,8 @@ FORM add_selected_auths_to_role.
         MESSAGE |No authorization (S_USER_VAL) to maintain object { ls_chk_cb-object }.| TYPE 'S' DISPLAY LIKE 'E'.
         RETURN.
       ENDIF.
-    ELSE.
+    ENDIF.
+    IF ls_chk_cb-values IS NOT INITIAL OR ls_chk_cb-org_fields IS NOT INITIAL.
       LOOP AT ls_chk_cb-values INTO DATA(ls_chk_v).
         PERFORM check_s_user_val_nonorg USING ls_chk_cb-object ls_chk_v-field ls_chk_v-low space
                                       CHANGING lv_chk_ok lv_chk_err.
@@ -1573,8 +1598,9 @@ FORM add_selected_auths_to_role.
              AND ( ( ls_p51_h1-low IS NOT INITIAL AND ls_p51_h1-low <> '-1'
                      AND ls_p51_h1-low <> '$' AND ls_p51_h1-low <> ls_uo_h1-varbl )
                    OR ls_p51_h1-high IS NOT INITIAL ).
-            PERFORM check_s_user_val_org USING ls_uo_h1-varbl ls_p51_h1-low ls_p51_h1-high
-                                         CHANGING lv_chk_ok lv_chk_err.
+            " Decoupled concrete org override is copied directly as object-level AGR_1251 -> check object S_USER_VAL
+            PERFORM check_s_user_val_nonorg USING ls_p50-object ls_p51_h1-field ls_p51_h1-low ls_p51_h1-high
+                                            CHANGING lv_chk_ok lv_chk_err.
             IF lv_chk_ok = abap_false.
               MESSAGE |{ lv_chk_err } (Master { ls_p50-object }/{ ls_p51_h1-field })| TYPE 'S' DISPLAY LIKE 'E'.
               RETURN.
@@ -2105,6 +2131,24 @@ FORM add_selected_auths_to_role.
     RETURN.
   ENDIF.
 
+  " Enforce SCC4 / CSOL client changeability upfront before acquiring locks or mutating roles
+  CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+    EXCEPTIONS
+      no_automatic_recording  = 1
+      automatic_recording     = 2
+      no_changes_allowed      = 3
+      no_transport_allowed    = 4
+      no_solman_rfc_available = 5
+      rfc_error               = 6
+      OTHERS                  = 7.
+  IF sy-subrc = 3.
+    MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+    MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'S' DISPLAY LIKE 'E'.
+    RETURN.
+  ENDIF.
+
   " Pre-flight lock check (all-or-nothing): verify the Leading Role AND every derived child role can be
   " locked BEFORE any menu / auth / profile change is committed. If any role is open in PFCG edit mode
   " (foreign lock), abort with zero DB writes instead of updating the master and silently skipping children.
@@ -2116,12 +2160,14 @@ FORM add_selected_auths_to_role.
   LOOP AT lt_pre_lock_roles INTO DATA(lv_pre_lock_role).
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
-        activity_group = lv_pre_lock_role
-        no_dialog      = 'X'
+        activity_group          = lv_pre_lock_role
+        chk_setting             = space
+        no_dialog               = 'X'
       EXCEPTIONS
-        foreign_lock   = 1
-        system_error   = 2
-        OTHERS         = 3.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc = 0.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
         EXPORTING
@@ -2142,7 +2188,7 @@ FORM add_selected_auths_to_role.
     MESSAGE |No changes made. Role(s) locked in PFCG: { lv_pre_locked_txt }. Exit Edit mode and retry.| TYPE 'S' DISPLAY LIKE 'E'.
     RETURN.
   ENDIF.
-  CLEAR gt_der_issues.
+  CLEAR: gt_der_issues, gv_last_gen_err.
 
   " Take snapshot of active objects in Master Role before any menu / auth additions
   SELECT DISTINCT object FROM agr_1250
@@ -2165,10 +2211,12 @@ FORM add_selected_auths_to_role.
     ENDIF.
 
     DATA(lv_s1_allow_star) = xsdbool( lt_sel_combos IS INITIAL AND lt_org_vals IS INITIAL ).
+    DATA(lv_s1_need_merge) = abap_false.
     CLEAR lv_s1_need_gen.
     IF lv_menu_added > 0.
       COMMIT WORK AND WAIT.
-      lv_s1_need_gen = abap_true.
+      lv_s1_need_gen   = abap_true.
+      lv_s1_need_merge = abap_true.
     ELSEIF lv_menu_failed > 0 AND lv_s1_allow_star = abap_true.
       MESSAGE |No transaction was added to the menu of role { lv_target_role }:{ lv_failed_txt }| TYPE 'S' DISPLAY LIKE 'E'.
       RETURN.
@@ -2188,19 +2236,24 @@ FORM add_selected_auths_to_role.
           no_authorization_data = lv_s1_noa
         EXCEPTIONS
           OTHERS                = 1.
-      IF lv_s1_col <> 'GREEN' AND lv_s1_noa <> 'X'.
+      IF lv_s1_col <> 'GREEN' OR lv_s1_noa = 'X'.
         lv_s1_need_gen = abap_true.
+        IF lv_s1_noa = 'X' OR lv_s1_act = 'M' OR lv_s1_act = 'N'.
+          lv_s1_need_merge = abap_true.
+        ENDIF.
       ENDIF.
     ENDIF.
 
     IF lv_s1_need_gen = abap_true.
-      " Pass 1: Merge SU24 ('M') WITHOUT '*' and WITHOUT profile compile (generate_profile = space)
-      " so newly introduced org variables are committed before org fill + profile generation
-      PERFORM generate_role_profile USING lv_target_role 'M' abap_false abap_false CHANGING lv_gen_subrc.
-      IF lv_gen_subrc <> 0.
-        lv_gen_failed = abap_true.
-      ELSE.
-        COMMIT WORK AND WAIT.
+      " Pass 1: Merge SU24 ('M') via SUPRN_AUTH_DATA_IN_EXP_MODE (avoids SAP LSUPRNF25 check_state_save
+      " stale t_au_fld false rc=6 bug in SUPRN_DARK_MANIPULATE_PROFILE) when menu changed or merge needed
+      IF lv_s1_need_merge = abap_true.
+        PERFORM generate_role_profile USING lv_target_role 'M' abap_false abap_false CHANGING lv_gen_subrc.
+        IF lv_gen_subrc <> 0.
+          lv_gen_failed = abap_true.
+        ELSE.
+          COMMIT WORK AND WAIT.
+        ENDIF.
       ENDIF.
       " Sync Master orgs to '-1'
       IF lv_is_master_r = abap_true AND lv_gen_failed = abap_false.
@@ -2223,8 +2276,8 @@ FORM add_selected_auths_to_role.
     ENDIF.
   ENDIF.
 
-  " 2. If explicit authorization objects were selected (non-TCode), add them to Master/Standalone Role
-  IF lt_sel_combos IS NOT INITIAL OR lt_org_vals IS NOT INITIAL.
+  " 2. If explicit authorization objects were selected (non-TCode) and Step 1 did not fail, add to Master/Standalone Role
+  IF ( lt_sel_combos IS NOT INITIAL OR lt_org_vals IS NOT INITIAL ) AND lv_gen_failed = abap_false.
     DATA: lv_auth_counter TYPE i,
           lv_auth         TYPE xuauth,
           lv_merge_auth   TYPE xuauth,
@@ -2250,15 +2303,17 @@ FORM add_selected_auths_to_role.
     CLEAR: lv_auth_counter, lt_new_auths, lt_tobj_vars,
            lv_save_err, lv_org_save_err, lv_sval_abort, lv_sval_msg.
 
-    " Lock Role (Enqueue with no_dialog = 'X')
+    " Lock Role (Enqueue with chk_setting = space and no_dialog = 'X')
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
-        activity_group = lv_target_role
-        no_dialog      = 'X'
+        activity_group          = lv_target_role
+        chk_setting             = space
+        no_dialog               = 'X'
       EXCEPTIONS
-        foreign_lock   = 1
-        system_error   = 2
-        OTHERS         = 3.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       DATA(lv_lock_user) = sy-msgv1.
       lv_step2_err = abap_true.
@@ -2320,7 +2375,7 @@ FORM add_selected_auths_to_role.
           activity_group = lv_target_role
         EXCEPTIONS
           OTHERS         = 0.
-      IF lv_menu_added = 0.
+      IF lv_menu_added = 0 AND lv_s1_need_gen = abap_false.
         PERFORM eval_auths_for_role USING gv_selected_role.
         IF go_grid_auths IS BOUND.
           go_grid_auths->refresh_table_display( is_stable = VALUE #( row = 'X' col = 'X' ) ).
@@ -2647,7 +2702,7 @@ FORM add_selected_auths_to_role.
             OTHERS         = 0.
         lv_step2_err = abap_true.
         lv_step2_msg = lv_sval_msg.
-        IF lv_menu_added = 0.
+        IF lv_menu_added = 0 AND lv_s1_need_gen = abap_false.
           MESSAGE lv_step2_msg TYPE 'S' DISPLAY LIKE 'E'.
           RETURN.
         ENDIF.
@@ -2701,6 +2756,12 @@ FORM add_selected_auths_to_role.
       ENDIF.
 
       IF lv_save_err = abap_false.
+        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+          EXPORTING
+            activity_group = lv_target_role
+            no_commit      = 'X'
+          EXCEPTIONS
+            OTHERS         = 0.
         CALL FUNCTION 'PRGN_UPDATE_DATABASE'
           EXCEPTIONS
             OTHERS = 1.
@@ -2719,17 +2780,11 @@ FORM add_selected_auths_to_role.
             OTHERS         = 0.
         lv_step2_err = abap_true.
         lv_step2_msg = |Failed to save authorization data for role { lv_target_role }. Explicit auth changes rolled back.|.
-        IF lv_menu_added = 0.
+        IF lv_menu_added = 0 AND lv_s1_need_gen = abap_false.
           MESSAGE lv_step2_msg TYPE 'S' DISPLAY LIKE 'E'.
           RETURN.
         ENDIF.
       ELSE.
-        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-          EXPORTING
-            activity_group = lv_target_role
-            no_commit      = 'X'
-          EXCEPTIONS
-            OTHERS         = 0.
         COMMIT WORK AND WAIT.
 
         " Unlock Role BEFORE org sync / profile generation
@@ -2759,8 +2814,9 @@ FORM add_selected_auths_to_role.
       ENDIF.
     ENDIF.
 
-    " Re-generate target profile if Step 1 modified Master/menu and Step 2 failed before compiling profile
-    IF ( ( lv_is_master_r = abap_true AND lv_m_org_mod = abap_true ) OR lv_menu_added > 0 )
+    " Re-generate target profile if Step 1 modified Master/menu (including Pass 1 SU24 merge) and Step 2 failed
+    IF ( ( lv_is_master_r = abap_true AND lv_m_org_mod = abap_true )
+         OR lv_menu_added > 0 OR lv_s1_need_gen = abap_true )
        AND lv_step2_err = abap_true.
       PERFORM generate_role_profile USING lv_target_role ' ' abap_true abap_false CHANGING lv_gen_subrc.
       IF lv_gen_subrc <> 0.
@@ -2831,8 +2887,8 @@ FORM add_selected_auths_to_role.
 
   " 4. Add newly introduced Master Role objects AND SU24 accompanying objects into lt_sel_objects
   IF lv_step2_err = abap_true OR lv_lead_read_err = abap_true.
-    " Step 2 failed -> derive ONLY Step 1 menu/SU24 objects; Step 3 failed -> do NOT propagate partial reads
-    CLEAR lt_sel_objects.
+    " Step 2 failed -> derive ONLY Step 1 menu/SU24 objects (never orphaned orgs); Step 3 failed -> abort
+    CLEAR: lt_sel_objects, lt_org_vals.
   ENDIF.
   IF lv_lead_read_err = abap_false.
     LOOP AT lt_auth_data INTO DATA(ls_ad_chk)
@@ -2855,10 +2911,32 @@ FORM add_selected_auths_to_role.
   DATA: lv_der_count TYPE i VALUE 0.
 
   lv_clicked_der = COND agr_name( WHEN lv_is_derived = abap_true THEN gv_selected_role ELSE space ).
+  DATA(lv_der_need_regen) = abap_false.
+  IF lv_clicked_der IS NOT INITIAL.
+    DATA: lv_cd_col TYPE char10,
+          lv_cd_msg TYPE char200,
+          lv_cd_act TYPE char01,
+          lv_cd_noa TYPE char01.
+    CLEAR: lv_cd_col, lv_cd_msg, lv_cd_act, lv_cd_noa.
+    CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+      EXPORTING
+        activity_group        = lv_clicked_der
+      IMPORTING
+        message_text          = lv_cd_msg
+        recommended_action    = lv_cd_act
+        led_color             = lv_cd_col
+        no_authorization_data = lv_cd_noa
+      EXCEPTIONS
+        OTHERS                = 1.
+    IF sy-subrc = 0 AND lv_cd_col <> 'GREEN' AND lv_cd_noa <> 'X'.
+      lv_der_need_regen = abap_true.
+    ENDIF.
+  ENDIF.
   IF lv_lead_read_err = abap_false
+     AND lv_gen_failed = abap_false
      AND lt_child_roles IS NOT INITIAL
      AND ( lt_sel_objects IS NOT INITIAL OR lt_menu_tcodes IS NOT INITIAL
-           OR ( lv_clicked_der IS NOT INITIAL AND lt_org_vals IS NOT INITIAL ) ).
+           OR ( lv_clicked_der IS NOT INITIAL AND ( lt_org_vals IS NOT INITIAL OR lv_der_need_regen = abap_true ) ) ).
     PERFORM derive_specific_objects
       USING lv_target_role
             lt_child_roles
@@ -3529,12 +3607,14 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
 
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
     EXPORTING
-      activity_group = pv_role
-      no_dialog      = 'X'
+      activity_group          = pv_role
+      chk_setting             = space
+      no_dialog               = 'X'
     EXCEPTIONS
-      foreign_lock   = 1
-      system_error   = 2
-      OTHERS         = 3.
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
   IF sy-subrc <> 0.
     ev_err = abap_true.
     RETURN.
@@ -3607,6 +3687,12 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
     ENDIF.
 
     IF lv_save_err = abap_false.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = pv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -3621,12 +3707,6 @@ FORM ensure_master_org_levels USING    pv_role    TYPE agr_name
       cv_org_mod = abap_false.
       ev_err     = abap_true.
     ELSE.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = pv_role
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ENDIF.
   ENDIF.
@@ -3681,12 +3761,14 @@ FORM restore_role_1251_org_bindings USING    iv_agr_name TYPE agr_name
 
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
     EXPORTING
-      activity_group = iv_agr_name
-      no_dialog      = 'X'
+      activity_group          = iv_agr_name
+      chk_setting             = space
+      no_dialog               = 'X'
     EXCEPTIONS
-      foreign_lock   = 1
-      system_error   = 2
-      OTHERS         = 3.
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
   IF sy-subrc <> 0.
     ev_err = abap_true.
     RETURN.
@@ -3866,6 +3948,12 @@ FORM restore_role_1251_org_bindings USING    iv_agr_name TYPE agr_name
     ENDIF.
 
     IF lv_save_err = abap_false.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_agr_name
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -3879,12 +3967,6 @@ FORM restore_role_1251_org_bindings USING    iv_agr_name TYPE agr_name
       CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
       ev_err = abap_true.
     ELSE.
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = iv_agr_name
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ENDIF.
   ENDIF.
@@ -3962,12 +4044,14 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
   " SU53-M4: Enqueue role BEFORE reading menu nodes to avoid TOCTOU overwrite race
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
     EXPORTING
-      activity_group = pv_role
-      no_dialog      = 'X'
+      activity_group          = pv_role
+      chk_setting             = space
+      no_dialog               = 'X'
     EXCEPTIONS
-      foreign_lock   = 1
-      system_error   = 2
-      OTHERS         = 3.
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
   IF sy-subrc <> 0.
     DATA(lv_menu_lock_u) = sy-msgv1.
     cv_abort = abap_true.
@@ -4135,13 +4219,14 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
     DELETE TABLE ct_tcodes WITH TABLE KEY table_line = lv_inv_tc.
   ENDLOOP.
 
-  " 5. Save updated menu nodes if new transactions were added (lock already held -> enqueue = space)
+  " 5. Save updated menu nodes if new transactions were added (lock already held -> enqueue = space, no_commit = 'X')
   IF lv_nodes_changed = abap_true.
     CALL FUNCTION 'PRGN_STRU_SAVE_NODES'
       EXPORTING
         activity_group    = pv_role
         use_global_tables = space
         enqueue           = space
+        no_commit         = 'X'
       IMPORTING
         error_flag        = lv_err_flag
       TABLES
@@ -4155,6 +4240,8 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
 
     IF sy-subrc <> 0 OR lv_err_flag IS NOT INITIAL.
       DATA(lv_save_rc) = sy-subrc.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
         EXPORTING
           activity_group = pv_role.
@@ -4168,6 +4255,15 @@ FORM add_tcodes_to_role_menu USING pv_role TYPE agr_name
       ENDIF.
       RETURN.
     ENDIF.
+    " Always refresh MENU timestamp under the same held lock (guards against SAP LPRGN_STRUCTUREF06
+    " STATICS ld_old_role cache skipping PRGN_SET_MENU_TIMESTAMP across repeated clicks in same session)
+    CALL FUNCTION 'PRGN_SET_MENU_TIMESTAMP'
+      EXPORTING
+        activity_group = pv_role
+        no_commit      = 'X'
+      EXCEPTIONS
+        OTHERS         = 0.
+    COMMIT WORK AND WAIT.
   ENDIF.
 
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
@@ -4208,12 +4304,14 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
   IF pv_caller_locked = abap_false.
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
-        activity_group = pv_role
-        no_dialog      = 'X'
+        activity_group          = pv_role
+        chk_setting             = space
+        no_dialog               = 'X'
       EXCEPTIONS
-        foreign_lock   = 1
-        system_error   = 2
-        OTHERS         = 3.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       cv_subrc = sy-subrc.
       RETURN.
@@ -4275,7 +4373,8 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
              OR ls_ror-high IS NOT INITIAL ).
       CONTINUE.
     ENDIF.
-    IF ls_ror-low = ls_ror-varbl AND ls_ror-high IS INITIAL.
+    IF ( ls_ror-low = ls_ror-varbl OR ls_ror-low IS INITIAL OR ls_ror-low = '$' OR ls_ror-low = '-1' )
+       AND ls_ror-high IS INITIAL.
       INSERT ls_ror-varbl INTO TABLE lt_vars_dist.
     ENDIF.
   ENDLOOP.
@@ -4409,7 +4508,25 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
   lv_do_gen_prof = COND char01(
     WHEN pv_allow_star = abap_false AND pv_rebuild = 'M' THEN space ELSE 'X' ).
 
-  IF lv_eff_star = abap_true AND lv_do_gen_prof = 'X'.
+  " Only exempt S_RFCACL from native SUPRN fill_fields_with_star = 'X' when S_RFCACL actually has
+  " an OPEN (empty/'$'/'-1') RFC_SYSID / RFC_CLIENT / RFC_USER field; already-maintained S_RFCACL
+  " is never overwritten by SUPRN and must NOT block native '*' filling on the rest of the role!
+  DATA(lv_has_open_rfcacl) = abap_false.
+  SELECT SINGLE @abap_true
+    FROM agr_1251 AS f
+    INNER JOIN agr_1250 AS a
+      ON a~agr_name = f~agr_name AND a~object = f~object AND a~auth = f~auth
+    WHERE f~agr_name = @pv_role
+      AND f~object   = 'S_RFCACL'
+      AND f~field IN ( 'RFC_SYSID', 'RFC_CLIENT', 'RFC_USER' )
+      AND ( f~low = @space OR f~low = '$' OR f~low = '-1' )
+      AND f~high     = @space
+      AND f~deleted  = @space AND f~copied <> 'I'
+      AND a~deleted  = @space AND a~copied <> 'I'
+    INTO @lv_has_open_rfcacl.
+
+  " When S_RFCACL has an open critical field, pre-fill all other open fields explicitly before SUPRN
+  IF lv_eff_star = abap_true AND lv_do_gen_prof = 'X' AND lv_has_open_rfcacl = abap_true.
     CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
       EXPORTING
         activity_group    = pv_role
@@ -4456,7 +4573,8 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
         IF NOT line_exists( lt_g_act_hdr[ object = ls_g51_m-object auth = ls_g51_m-auth ] ).
           CONTINUE.
         ENDIF.
-        IF ls_g51_m-low IS NOT INITIAL OR ls_g51_m-high IS NOT INITIAL.
+        IF ( ls_g51_m-low IS NOT INITIAL AND ls_g51_m-low <> '$' AND ls_g51_m-low <> '-1' )
+           OR ls_g51_m-high IS NOT INITIAL.
           INSERT VALUE ty_g_oaf(
             object = ls_g51_m-object auth = ls_g51_m-auth field = ls_g51_m-field )
             INTO TABLE lt_g_maint_flds.
@@ -4465,7 +4583,8 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
 
       LOOP AT lt_g51 INTO DATA(ls_g51_f).
         IF ls_g51_f-deleted = space AND ls_g51_f-copied <> 'I'
-           AND ls_g51_f-low IS INITIAL AND ls_g51_f-high IS INITIAL
+           AND ( ls_g51_f-low IS INITIAL OR ls_g51_f-low = '$' OR ls_g51_f-low = '-1' )
+           AND ls_g51_f-high IS INITIAL
            AND line_exists( lt_g_act_hdr[ object = ls_g51_f-object auth = ls_g51_f-auth ] )
            AND NOT line_exists( lt_g_usorg[ field = ls_g51_f-field ] )
            AND NOT ( ls_g51_f-object = 'S_RFCACL'
@@ -4641,6 +4760,12 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
     ENDIF.
 
     IF lv_save_err = abap_false.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = pv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
       CALL FUNCTION 'PRGN_UPDATE_DATABASE'
         EXCEPTIONS
           OTHERS = 1.
@@ -4661,57 +4786,327 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
       RETURN.
     ENDIF.
 
-    CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-      EXPORTING
-        activity_group = pv_role
-        no_commit      = 'X'
-      EXCEPTIONS
-        OTHERS         = 0.
     COMMIT WORK AND WAIT.
   ENDIF.
 
-  " Always release lock BEFORE profile generation (which manages its own lock lifecycle)
+  " Clear PRGN_AUTH enqueue cache after COMMIT drops _scope = '2' lock, then re-lock for SUPRN_DARK_MANIPULATE_PROFILE
   CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
     EXPORTING
       activity_group = pv_role
     EXCEPTIONS
       OTHERS         = 0.
 
-  " Both permitted Org Levels (exempting $RFC_*) and open non-org fields (exempting S_RFCACL)
-  " were already filled explicitly above; keep both dark-gen star flags = space.
-  DATA(lv_fill_org_star) = VALUE char01( ).
-
-  CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
     EXPORTING
-      activity_group        = pv_role
-      fill_orgs_with_star   = lv_fill_org_star
-      fill_fields_with_star = space
-      no_dialog             = 'X'
-      rebuild_auth_data     = pv_rebuild
-      generate_profile      = lv_do_gen_prof
-    IMPORTING
-      return                = lt_return
+      activity_group          = pv_role
+      chk_setting             = space
+      no_dialog               = 'X'
     EXCEPTIONS
-      open_auths                     = 1
-      no_auth_for_gen                = 2
-      no_auths                       = 3
-      too_many_auths                 = 4
-      error_when_generating_profile  = 5
-      no_auth_for_auth_maint         = 6
-      no_auth_for_role_change        = 7
-      no_auth_for_prof_creation      = 8
-      error_message                  = 9
-      OTHERS                         = 10.
-  cv_subrc = sy-subrc.
-  IF lv_do_gen_prof = space AND cv_subrc = 1.
-    CLEAR cv_subrc.
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    cv_subrc = sy-subrc.
+    RETURN.
   ENDIF.
 
-  IF cv_subrc = 0.
-    LOOP AT lt_return INTO DATA(ls_gen_ret) WHERE type CA 'EAX'.
-      cv_subrc = 4.
-      EXIT.
+  " Use native SAP '*' filling in SUPRN_DARK_MANIPULATE_PROFILE whenever safe:
+  " - fill_fields_with_star = 'X' when lv_eff_star = 'X' and S_RFCACL has no open critical fields
+  " - fill_orgs_with_star   = 'X' on Standalone/Derived roles when lv_eff_star = 'X' and no open $RFC_* orgs exist
+  DATA(lv_has_open_crit_org) = abap_false.
+  LOOP AT lt_orgs INTO DATA(ls_co_chk_g)
+    WHERE ( varbl = '$RFC_SYSID' OR varbl = '$RFC_CLIENT' OR varbl = '$RFC_USER' )
+      AND ( low IS INITIAL OR low = '$' OR low = '-1' )
+      AND high IS INITIAL.
+    lv_has_open_crit_org = abap_true.
+    EXIT.
+  ENDLOOP.
+  DATA(lv_fill_org_star) = COND char01(
+    WHEN lv_eff_star = abap_true
+         AND NOT ( lv_parent IS INITIAL AND lv_child IS NOT INITIAL )
+         AND lv_has_open_crit_org = abap_false
+    THEN 'X' ELSE space ).
+  DATA(lv_fill_fld_star) = COND char01(
+    WHEN lv_eff_star = abap_true AND lv_has_open_rfcacl = abap_false
+    THEN 'X' ELSE space ).
+
+  CLEAR lt_return.
+  DATA(lv_suprn_msg) = ``.
+  IF lv_do_gen_prof = space AND pv_rebuild = 'M'.
+    " Use SAP SUPRN_AUTH_DATA_IN_EXP_MODE( expert_mode = 'M' ) instead of SUPRN_DARK_MANIPULATE_PROFILE
+    " for SU24 merge: SAP LSUPRNF25 FORM check_state_save leaves old d_au_fld rows in global t_au_fld[]
+    " whenever an existing Standard object widens, causing SUPRN_DARK_MANIPULATE_PROFILE to raise a
+    " false no_auth_for_auth_maint (rc=6) even for SAP_ALL users!
+    DATA: lt_exp_1250 TYPE TABLE OF pt1250,
+          lt_exp_1251 TYPE TABLE OF pt1251,
+          lt_exp_1252 TYPE TABLE OF pt1252,
+          lt_exp_ret  TYPE TABLE OF bapiret2,
+          lv_mrg_err  TYPE abap_bool.
+    CLEAR: lt_exp_1250, lt_exp_1251, lt_exp_1252, lt_exp_ret, lv_mrg_err.
+
+    CALL FUNCTION 'SUPRN_AUTH_DATA_IN_EXP_MODE'
+      EXPORTING
+        role                = pv_role
+        expert_mode         = 'M'
+        simulate            = 'X'
+        output_in_db_format = 'X'
+      TABLES
+        auths               = lt_exp_1250
+        auth_values         = lt_exp_1251
+        org_values          = lt_exp_1252
+        return              = lt_exp_ret
+      EXCEPTIONS
+        OTHERS              = 1.
+    cv_subrc = sy-subrc.
+    LOOP AT lt_exp_ret INTO DATA(ls_exp_ret) WHERE type CA 'EAX'.
+      DATA(lv_e_line) = ls_exp_ret-message.
+      IF lv_e_line IS INITIAL AND ls_exp_ret-id IS NOT INITIAL.
+        MESSAGE ID ls_exp_ret-id TYPE 'S' NUMBER ls_exp_ret-number
+          WITH ls_exp_ret-message_v1 ls_exp_ret-message_v2
+               ls_exp_ret-message_v3 ls_exp_ret-message_v4 INTO lv_e_line.
+      ENDIF.
+      IF lv_e_line IS NOT INITIAL.
+        lv_suprn_msg = COND #( WHEN lv_suprn_msg IS INITIAL THEN lv_e_line ELSE |{ lv_suprn_msg }; { lv_e_line }| ).
+      ENDIF.
+      IF cv_subrc = 0.
+        cv_subrc = 4.
+      ENDIF.
     ENDLOOP.
+
+    IF cv_subrc = 0 AND lt_exp_1250 IS INITIAL AND lt_exp_ret IS NOT INITIAL.
+      cv_subrc = 4.
+      IF lv_suprn_msg IS INITIAL.
+        lv_suprn_msg = 'SU24 merge returned empty authorization data with messages'.
+      ENDIF.
+    ENDIF.
+
+    IF cv_subrc = 0.
+      " Match SAP LSUPRNF43 db_save_auth normalization (clear copied/neu on 1251; neu='O' on 1250)
+      LOOP AT lt_exp_1251 ASSIGNING FIELD-SYMBOL(<ls_e51>).
+        <ls_e51>-copied = space.
+        <ls_e51>-neu    = 'O'.
+      ENDLOOP.
+      DELETE ADJACENT DUPLICATES FROM lt_exp_1251.
+      LOOP AT lt_exp_1250 ASSIGNING FIELD-SYMBOL(<ls_e50>).
+        <ls_e50>-neu = 'O'.
+      ENDLOOP.
+
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
+        EXPORTING
+          activity_group = pv_role
+        TABLES
+          auth_data      = lt_exp_1250
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc <> 0.
+        lv_mrg_err = abap_true.
+      ENDIF.
+      IF lv_mrg_err = abap_false.
+        CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
+          EXPORTING
+            activity_group = pv_role
+          TABLES
+            field_values   = lt_exp_1251
+          EXCEPTIONS
+            OTHERS         = 1.
+        IF sy-subrc <> 0.
+          lv_mrg_err = abap_true.
+        ENDIF.
+      ENDIF.
+      IF lv_mrg_err = abap_false.
+        CALL FUNCTION 'PRGN_1252_SAVE_ORG_LEVELS'
+          EXPORTING
+            activity_group = pv_role
+          TABLES
+            org_levels     = lt_exp_1252
+          EXCEPTIONS
+            OTHERS         = 1.
+        IF sy-subrc <> 0.
+          lv_mrg_err = abap_true.
+        ENDIF.
+      ENDIF.
+      IF lv_mrg_err = abap_false.
+        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+          EXPORTING
+            activity_group = pv_role
+            no_commit      = 'X'
+          EXCEPTIONS
+            OTHERS         = 0.
+        CALL FUNCTION 'PRGN_UPDATE_DATABASE'
+          EXCEPTIONS
+            OTHERS = 1.
+        IF sy-subrc <> 0.
+          lv_mrg_err = abap_true.
+        ENDIF.
+      ENDIF.
+      IF lv_mrg_err = abap_true.
+        cv_subrc = 4.
+        lv_suprn_msg = 'Failed to save merged SU24 authorization data'.
+      ENDIF.
+    ENDIF.
+
+    IF cv_subrc = 0.
+      COMMIT WORK AND WAIT.
+      " Always advance AGR_TIME(PROFILE) & clear FORCE_MIX (even on 0-diff merge) under fresh lock
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+        EXPORTING
+          activity_group = pv_role
+        EXCEPTIONS
+          OTHERS         = 0.
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+        EXPORTING
+          activity_group = pv_role
+          chk_setting    = space
+          no_dialog      = 'X'
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc = 0.
+        CALL FUNCTION 'PRGN_SET_PROFILE_TIMESTAMP'
+          EXPORTING
+            activity_group = pv_role
+          EXCEPTIONS
+            OTHERS         = 0.
+        COMMIT WORK AND WAIT.
+      ENDIF.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    ENDIF.
+  ELSE.
+    CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+      EXPORTING
+        activity_group        = pv_role
+        fill_orgs_with_star   = lv_fill_org_star
+        fill_fields_with_star = lv_fill_fld_star
+        no_dialog             = 'X'
+        rebuild_auth_data     = pv_rebuild
+        generate_profile      = lv_do_gen_prof
+      IMPORTING
+        return                = lt_return
+      EXCEPTIONS
+        open_auths                     = 1
+        no_auth_for_gen                = 2
+        no_auths                       = 3
+        too_many_auths                 = 4
+        error_when_generating_profile  = 5
+        no_auth_for_auth_maint         = 6
+        no_auth_for_role_change        = 7
+        no_auth_for_prof_creation      = 8
+        error_message                  = 9
+        OTHERS                         = 10.
+    cv_subrc = sy-subrc.
+    IF lv_do_gen_prof = space AND cv_subrc = 1.
+      CLEAR cv_subrc.
+    ENDIF.
+
+    LOOP AT lt_return INTO DATA(ls_gen_ret) WHERE type CA 'EAX'.
+      DATA(lv_r_line) = ls_gen_ret-message.
+      IF lv_r_line IS INITIAL AND ls_gen_ret-id IS NOT INITIAL.
+        MESSAGE ID ls_gen_ret-id TYPE 'S' NUMBER ls_gen_ret-number
+          WITH ls_gen_ret-message_v1 ls_gen_ret-message_v2
+               ls_gen_ret-message_v3 ls_gen_ret-message_v4 INTO lv_r_line.
+      ENDIF.
+      IF lv_r_line IS NOT INITIAL.
+        lv_suprn_msg = COND #( WHEN lv_suprn_msg IS INITIAL THEN lv_r_line ELSE |{ lv_suprn_msg }; { lv_r_line }| ).
+      ENDIF.
+      IF cv_subrc = 0.
+        cv_subrc = 4.
+      ENDIF.
+    ENDLOOP.
+    IF cv_subrc <> 0 AND lv_suprn_msg IS INITIAL AND sy-msgid IS NOT INITIAL.
+      MESSAGE ID sy-msgid TYPE 'S' NUMBER sy-msgno
+        WITH sy-msgv1 sy-msgv2 sy-msgv3 sy-msgv4 INTO lv_suprn_msg.
+    ENDIF.
+
+    IF cv_subrc = 0.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    ENDIF.
+  ENDIF.
+
+  " Always dequeue after SUPRN_DARK_MANIPULATE_PROFILE (and BEFORE retry / fallback PRGN_AUTO_GENERATE_PROFILE_NEW)
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = pv_role
+    EXCEPTIONS
+      OTHERS         = 0.
+
+  " Safety net: if SAP SUPRN still raised open_auths (rc=1) under p_star='X' (e.g., SAP ast_set_class
+  " skipped non-S_RFCACL critical/open fields), explicitly fill remaining open non-org AGR_1251/TOBJ fields
+  " with '*' (checking S_USER_VAL) and re-run SUPRN_DARK_MANIPULATE_PROFILE once.
+  IF lv_do_gen_prof = 'X' AND lv_eff_star = abap_true AND cv_subrc = 1 AND lv_has_open_rfcacl = abap_false.
+    DATA: lv_sn_ok  TYPE abap_bool,
+          lv_sn_err TYPE string.
+    CLEAR: lv_sn_ok, lv_sn_err.
+    PERFORM fill_remaining_open_fields USING pv_role CHANGING lv_sn_ok lv_sn_err.
+    IF lv_sn_ok = abap_true.
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+        EXPORTING
+          activity_group          = pv_role
+          chk_setting             = space
+          no_dialog               = 'X'
+        EXCEPTIONS
+          foreign_lock            = 1
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
+      IF sy-subrc = 0.
+        CLEAR: lt_return, lv_suprn_msg.
+        CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+          EXPORTING
+            activity_group        = pv_role
+            fill_orgs_with_star   = lv_fill_org_star
+            fill_fields_with_star = 'X'
+            no_dialog             = 'X'
+            rebuild_auth_data     = space
+            generate_profile      = 'X'
+          IMPORTING
+            return                = lt_return
+          EXCEPTIONS
+            open_auths                     = 1
+            no_auth_for_gen                = 2
+            no_auths                       = 3
+            too_many_auths                 = 4
+            error_when_generating_profile  = 5
+            no_auth_for_auth_maint         = 6
+            no_auth_for_role_change        = 7
+            no_auth_for_prof_creation      = 8
+            error_message                  = 9
+            OTHERS                         = 10.
+        cv_subrc = sy-subrc.
+        LOOP AT lt_return INTO ls_gen_ret WHERE type CA 'EAX'.
+          lv_r_line = ls_gen_ret-message.
+          IF lv_r_line IS INITIAL AND ls_gen_ret-id IS NOT INITIAL.
+            MESSAGE ID ls_gen_ret-id TYPE 'S' NUMBER ls_gen_ret-number
+              WITH ls_gen_ret-message_v1 ls_gen_ret-message_v2
+                   ls_gen_ret-message_v3 ls_gen_ret-message_v4 INTO lv_r_line.
+          ENDIF.
+          IF lv_r_line IS NOT INITIAL.
+            lv_suprn_msg = COND #( WHEN lv_suprn_msg IS INITIAL THEN lv_r_line ELSE |{ lv_suprn_msg }; { lv_r_line }| ).
+          ENDIF.
+          IF cv_subrc = 0.
+            cv_subrc = 4.
+          ENDIF.
+        ENDLOOP.
+        IF cv_subrc = 0.
+          COMMIT WORK AND WAIT.
+        ELSE.
+          ROLLBACK WORK.
+          CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+        ENDIF.
+        CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+          EXPORTING
+            activity_group = pv_role
+          EXCEPTIONS
+            OTHERS         = 0.
+      ENDIF.
+    ELSEIF lv_sn_err IS NOT INITIAL.
+      lv_suprn_msg = lv_sn_err.
+    ENDIF.
   ENDIF.
 
   " Fallback only on non-auth technical failure (never bypass S_USER_VAL / S_USER_AGR / S_USER_PRO denials)
@@ -4724,7 +5119,7 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
         no_dialog                   = 'X'
         rebuild_auth_data           = pv_rebuild
         org_levels_with_star        = lv_fill_org_star
-        fill_empty_fields_with_star = space
+        fill_empty_fields_with_star = lv_fill_fld_star
         generate_profile            = 'X'
       TABLES
         return                      = lt_return
@@ -4735,13 +5130,21 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
     IF cv_subrc = 0.
       LOOP AT lt_return INTO ls_gen_ret WHERE type CA 'EAX'.
         cv_subrc = 4.
+        IF lv_suprn_msg IS INITIAL AND ls_gen_ret-message IS NOT INITIAL.
+          lv_suprn_msg = ls_gen_ret-message.
+        ENDIF.
         EXIT.
       ENDLOOP.
+    ENDIF.
+    IF cv_subrc = 0.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
     ENDIF.
   ENDIF.
 
   IF cv_subrc = 0.
-    COMMIT WORK AND WAIT.
     IF lv_do_gen_prof = 'X'.
       DATA: lv_chk_col TYPE char10,
             lv_chk_msg TYPE char200,
@@ -4760,12 +5163,232 @@ FORM generate_role_profile USING pv_role          TYPE agr_name
           OTHERS                = 1.
       IF lv_chk_col <> 'GREEN' AND lv_chk_noa <> 'X'.
         cv_subrc = 4.
+        gv_last_gen_err = |LED={ lv_chk_col } ({ lv_chk_msg })|.
       ENDIF.
     ENDIF.
   ELSE.
-    ROLLBACK WORK.
-    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    DATA(lv_phase_lbl) = COND string( WHEN lv_do_gen_prof = space THEN `Merge` ELSE `Gen` ).
+    gv_last_gen_err = COND #(
+      WHEN lv_suprn_msg IS NOT INITIAL THEN |{ lv_phase_lbl } rc={ cv_subrc }: { lv_suprn_msg }|
+      ELSE |{ lv_phase_lbl } rc={ cv_subrc }| ).
   ENDIF.
+ENDFORM.
+
+FORM fill_remaining_open_fields USING    pv_role TYPE agr_name
+                                CHANGING cv_ok   TYPE abap_bool
+                                         cv_err  TYPE string.
+  TYPES: BEGIN OF ty_sn_oa,
+           object TYPE xuobject,
+           auth   TYPE xuauth,
+         END OF ty_sn_oa,
+         BEGIN OF ty_sn_oaf,
+           object TYPE xuobject,
+           auth   TYPE xuauth,
+           field  TYPE xufield,
+         END OF ty_sn_oaf.
+  DATA: lt_sn50    TYPE tt_pt1250,
+        lt_sn51    TYPE tt_pt1251,
+        lt_sn_c51  TYPE tt_pt1251,
+        lt_sn_uo   TYPE tt_usorg,
+        lt_sn_act  TYPE HASHED TABLE OF ty_sn_oa  WITH UNIQUE KEY object auth,
+        lt_sn_mod  TYPE HASHED TABLE OF ty_sn_oa  WITH UNIQUE KEY object auth,
+        lt_sn_mnt  TYPE HASHED TABLE OF ty_sn_oaf WITH UNIQUE KEY object auth field,
+        lt_sn_fil  TYPE HASHED TABLE OF ty_sn_oaf WITH UNIQUE KEY object auth field,
+        lv_sn_chg  TYPE abap_bool,
+        lv_sv_ok   TYPE abap_bool,
+        lv_sv_err  TYPE string.
+
+  CLEAR: cv_ok, cv_err.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group          = pv_role
+      chk_setting             = space
+      no_dialog               = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    cv_err = |Enqueue failed during open-field fill (rc={ sy-subrc })|.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
+    EXPORTING
+      activity_group    = pv_role
+    TABLES
+      auth_data         = lt_sn50
+    EXCEPTIONS
+      no_data_available = 1
+      OTHERS            = 2.
+  IF sy-subrc <> 0 OR lt_sn50 IS INITIAL.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING activity_group = pv_role EXCEPTIONS OTHERS = 0.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_1251_READ_FIELD_VALUES'
+    EXPORTING
+      activity_group    = pv_role
+    TABLES
+      field_values      = lt_sn51
+    EXCEPTIONS
+      no_data_available = 1
+      OTHERS            = 2.
+  IF sy-subrc = 2.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING activity_group = pv_role EXCEPTIONS OTHERS = 0.
+    RETURN.
+  ENDIF.
+
+  SELECT field, varbl FROM usorg INTO TABLE @lt_sn_uo.
+  LOOP AT lt_sn50 INTO DATA(ls_s50) WHERE deleted = space AND copied <> 'I'.
+    INSERT VALUE ty_sn_oa( object = ls_s50-object auth = ls_s50-auth ) INTO TABLE lt_sn_act.
+  ENDLOOP.
+  LOOP AT lt_sn51 INTO DATA(ls_s51m) WHERE deleted = space AND copied <> 'I'.
+    IF NOT line_exists( lt_sn_act[ object = ls_s51m-object auth = ls_s51m-auth ] ).
+      CONTINUE.
+    ENDIF.
+    IF ( ls_s51m-low IS NOT INITIAL AND ls_s51m-low <> '$' AND ls_s51m-low <> '-1' )
+       OR ls_s51m-high IS NOT INITIAL.
+      INSERT VALUE ty_sn_oaf( object = ls_s51m-object auth = ls_s51m-auth field = ls_s51m-field )
+        INTO TABLE lt_sn_mnt.
+    ENDIF.
+  ENDLOOP.
+
+  LOOP AT lt_sn51 INTO DATA(ls_s51f).
+    IF ls_s51f-deleted = space AND ls_s51f-copied <> 'I'
+       AND ( ls_s51f-low IS INITIAL OR ls_s51f-low = '$' OR ls_s51f-low = '-1' )
+       AND ls_s51f-high IS INITIAL
+       AND line_exists( lt_sn_act[ object = ls_s51f-object auth = ls_s51f-auth ] )
+       AND NOT line_exists( lt_sn_uo[ field = ls_s51f-field ] )
+       AND NOT ( ls_s51f-object = 'S_RFCACL'
+                 AND ( ls_s51f-field = 'RFC_SYSID' OR ls_s51f-field = 'RFC_CLIENT' OR ls_s51f-field = 'RFC_USER' ) ).
+      IF line_exists( lt_sn_mnt[ object = ls_s51f-object auth = ls_s51f-auth field = ls_s51f-field ] )
+         OR line_exists( lt_sn_fil[ object = ls_s51f-object auth = ls_s51f-auth field = ls_s51f-field ] ).
+        lv_sn_chg = abap_true.
+        CONTINUE.
+      ENDIF.
+      IF ls_s51f-object = 'S_TCODE' AND ls_s51f-field = 'TCD'.
+        AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+        IF sy-subrc <> 0.
+          cv_err = 'Missing S_USER_TCD "*" for open S_TCODE'.
+          EXIT.
+        ENDIF.
+      ENDIF.
+      PERFORM check_s_user_val_nonorg USING ls_s51f-object ls_s51f-field '*' space
+                                    CHANGING lv_sv_ok lv_sv_err.
+      IF lv_sv_ok = abap_false.
+        cv_err = lv_sv_err.
+        EXIT.
+      ENDIF.
+      ls_s51f-low  = '*'.
+      ls_s51f-high = space.
+      ls_s51f-neu  = 'O'.
+      IF ls_s51f-modified = 'S' OR ls_s51f-modified IS INITIAL.
+        ls_s51f-modified = 'G'.
+        INSERT VALUE ty_sn_oa( object = ls_s51f-object auth = ls_s51f-auth ) INTO TABLE lt_sn_mod.
+      ENDIF.
+      INSERT VALUE ty_sn_oaf( object = ls_s51f-object auth = ls_s51f-auth field = ls_s51f-field )
+        INTO TABLE lt_sn_fil.
+      lv_sn_chg = abap_true.
+    ENDIF.
+    APPEND ls_s51f TO lt_sn_c51.
+  ENDLOOP.
+
+  IF cv_err IS INITIAL AND lt_sn_act IS NOT INITIAL.
+    SELECT objct, fiel1, fiel2, fiel3, fiel4, fiel5, fiel6, fiel7, fiel8, fiel9, fiel0
+      FROM tobj FOR ALL ENTRIES IN @lt_sn50 WHERE objct = @lt_sn50-object INTO TABLE @DATA(lt_sn_tb).
+    DATA lt_sn_tf TYPE STANDARD TABLE OF xufield.
+    LOOP AT lt_sn50 INTO DATA(ls_s50t) WHERE deleted = space AND copied <> 'I'.
+      READ TABLE lt_sn_tb INTO DATA(ls_stb) WITH KEY objct = ls_s50t-object.
+      IF sy-subrc <> 0. CONTINUE. ENDIF.
+      CLEAR lt_sn_tf.
+      IF ls_stb-fiel1 IS NOT INITIAL. APPEND ls_stb-fiel1 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel2 IS NOT INITIAL. APPEND ls_stb-fiel2 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel3 IS NOT INITIAL. APPEND ls_stb-fiel3 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel4 IS NOT INITIAL. APPEND ls_stb-fiel4 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel5 IS NOT INITIAL. APPEND ls_stb-fiel5 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel6 IS NOT INITIAL. APPEND ls_stb-fiel6 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel7 IS NOT INITIAL. APPEND ls_stb-fiel7 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel8 IS NOT INITIAL. APPEND ls_stb-fiel8 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel9 IS NOT INITIAL. APPEND ls_stb-fiel9 TO lt_sn_tf. ENDIF.
+      IF ls_stb-fiel0 IS NOT INITIAL. APPEND ls_stb-fiel0 TO lt_sn_tf. ENDIF.
+      LOOP AT lt_sn_tf INTO DATA(lv_stf).
+        IF line_exists( lt_sn_uo[ field = lv_stf ] )
+           OR line_exists( lt_sn_mnt[ object = ls_s50t-object auth = ls_s50t-auth field = lv_stf ] )
+           OR line_exists( lt_sn_fil[ object = ls_s50t-object auth = ls_s50t-auth field = lv_stf ] )
+           OR ( ls_s50t-object = 'S_RFCACL'
+                AND ( lv_stf = 'RFC_SYSID' OR lv_stf = 'RFC_CLIENT' OR lv_stf = 'RFC_USER' ) ).
+          CONTINUE.
+        ENDIF.
+        IF ls_s50t-object = 'S_TCODE' AND lv_stf = 'TCD'.
+          AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+          IF sy-subrc <> 0.
+            cv_err = 'Missing S_USER_TCD "*" for open S_TCODE'.
+            EXIT.
+          ENDIF.
+        ENDIF.
+        PERFORM check_s_user_val_nonorg USING ls_s50t-object lv_stf '*' space
+                                      CHANGING lv_sv_ok lv_sv_err.
+        IF lv_sv_ok = abap_false.
+          cv_err = lv_sv_err.
+          EXIT.
+        ENDIF.
+        APPEND VALUE pt1251(
+          object   = ls_s50t-object
+          auth     = ls_s50t-auth
+          variant  = ' '
+          field    = lv_stf
+          low      = '*'
+          high     = space
+          modified = COND char01( WHEN ls_s50t-modified = 'U' THEN 'U' WHEN ls_s50t-modified = 'M' THEN 'M' ELSE 'G' )
+          neu      = 'O' ) TO lt_sn_c51.
+        IF ls_s50t-modified = 'S' OR ls_s50t-modified IS INITIAL.
+          INSERT VALUE ty_sn_oa( object = ls_s50t-object auth = ls_s50t-auth ) INTO TABLE lt_sn_mod.
+        ENDIF.
+        INSERT VALUE ty_sn_oaf( object = ls_s50t-object auth = ls_s50t-auth field = lv_stf ) INTO TABLE lt_sn_fil.
+        lv_sn_chg = abap_true.
+      ENDLOOP.
+      IF cv_err IS NOT INITIAL. EXIT. ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+  IF cv_err IS INITIAL AND lv_sn_chg = abap_true.
+    lt_sn51 = lt_sn_c51.
+    LOOP AT lt_sn50 ASSIGNING FIELD-SYMBOL(<ls_s50u>)
+      WHERE deleted = space AND copied <> 'I' AND ( modified = 'S' OR modified IS INITIAL ).
+      IF line_exists( lt_sn_mod[ object = <ls_s50u>-object auth = <ls_s50u>-auth ] ).
+        <ls_s50u>-modified = 'G'.
+        <ls_s50u>-neu      = 'O'.
+      ENDIF.
+    ENDLOOP.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
+      EXPORTING activity_group = pv_role TABLES field_values = lt_sn51 EXCEPTIONS OTHERS = 1.
+    IF sy-subrc = 0.
+      CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
+        EXPORTING activity_group = pv_role TABLES auth_data = lt_sn50 EXCEPTIONS OTHERS = 1.
+    ENDIF.
+    IF sy-subrc = 0.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING activity_group = pv_role no_commit = 'X' EXCEPTIONS OTHERS = 0.
+      CALL FUNCTION 'PRGN_UPDATE_DATABASE' EXCEPTIONS OTHERS = 1.
+    ENDIF.
+    IF sy-subrc = 0.
+      COMMIT WORK AND WAIT.
+      cv_ok = abap_true.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+      cv_err = 'Failed to save open-field "*" fallback'.
+    ENDIF.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING activity_group = pv_role EXCEPTIONS OTHERS = 0.
 ENDFORM.
 
 FORM match_auth_pattern USING    pv_pattern TYPE xuval
@@ -5203,6 +5826,25 @@ FORM derive_specific_objects
     RETURN.
   ENDIF.
 
+  " Collect active non-decoupled org variables referenced by Master Role so orphaned AGR_1252 rows are not propagated
+  TYPES: BEGIN OF ty_lead_hdr_key,
+           object TYPE tobj-objct,
+           auth   TYPE xuauth,
+         END OF ty_lead_hdr_key.
+  DATA: lt_lead_act_hdr  TYPE SORTED TABLE OF ty_lead_hdr_key WITH UNIQUE KEY object auth,
+        lt_lead_act_vars TYPE SORTED TABLE OF usorg-varbl WITH UNIQUE KEY table_line.
+
+  LOOP AT pt_lead_1250 INTO DATA(ls_l50_v) WHERE deleted = ' ' AND copied <> 'I'.
+    INSERT VALUE #( object = ls_l50_v-object auth = ls_l50_v-auth ) INTO TABLE lt_lead_act_hdr.
+  ENDLOOP.
+  LOOP AT pt_lead_1251 INTO DATA(ls_l51_v) WHERE deleted = ' ' AND copied <> 'I' AND high IS INITIAL.
+    READ TABLE lt_usorg INTO DATA(ls_uo_l) WITH TABLE KEY field = ls_l51_v-field.
+    IF sy-subrc = 0 AND ls_uo_l-varbl IS NOT INITIAL AND ls_l51_v-low = ls_uo_l-varbl
+       AND line_exists( lt_lead_act_hdr[ object = ls_l51_v-object auth = ls_l51_v-auth ] ).
+      INSERT ls_uo_l-varbl INTO TABLE lt_lead_act_vars.
+    ENDIF.
+  ENDLOOP.
+
   LOOP AT pt_child_roles INTO DATA(lv_child_role).
     CLEAR: lt_child_1250, lt_child_1251, lt_child_1252, lv_counter,
            lv_child_org_changed, lv_child_save_err.
@@ -5217,15 +5859,17 @@ FORM derive_specific_objects
       CONTINUE.
     ENDIF.
 
-    " 1. Enqueue derived role (with no_dialog = 'X')
+    " 1. Enqueue derived role (with chk_setting = space and no_dialog = 'X')
     CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
       EXPORTING
-        activity_group = lv_child_role
-        no_dialog      = 'X'
+        activity_group          = lv_child_role
+        chk_setting             = space
+        no_dialog               = 'X'
       EXCEPTIONS
-        foreign_lock   = 1
-        system_error   = 2
-        OTHERS         = 3.
+        foreign_lock            = 1
+        system_error            = 2
+        transport_check_problem = 3
+        OTHERS                  = 4.
     IF sy-subrc <> 0.
       cv_gen_failed = abap_true.
       PERFORM note_child_issue USING lv_child_role 'locked'.
@@ -5327,6 +5971,9 @@ FORM derive_specific_objects
 
     IF lv_child_auth_abort = abap_false.
       LOOP AT lt_lead_1252 INTO DATA(ls_l_org).
+        IF NOT line_exists( lt_lead_act_vars[ table_line = ls_l_org-varbl ] ).
+          CONTINUE.
+        ENDIF.
         DATA(lv_ch_has_any)   = abap_false.
         DATA(lv_ch_has_maint) = abap_false.
         DATA(lv_ch_has_blank) = abap_false.
@@ -5931,6 +6578,12 @@ FORM derive_specific_objects
       ENDIF.
 
       IF lv_child_save_err = abap_false.
+        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+          EXPORTING
+            activity_group = lv_child_role
+            no_commit      = 'X'
+          EXCEPTIONS
+            OTHERS         = 0.
         CALL FUNCTION 'PRGN_UPDATE_DATABASE'
           EXCEPTIONS
             OTHERS = 1.
@@ -5950,12 +6603,6 @@ FORM derive_specific_objects
         CONTINUE.
       ENDIF.
 
-      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-        EXPORTING
-          activity_group = lv_child_role
-          no_commit      = 'X'
-        EXCEPTIONS
-          OTHERS         = 0.
       COMMIT WORK AND WAIT.
     ENDIF.
 
@@ -5987,7 +6634,54 @@ FORM derive_specific_objects
       ENDIF.
     ENDIF.
 
-    " 8. Regenerate profile ONLY when derived role actually changed (never touch unchanged children)
+    " 7c. Ensure clicked ungenerated Derived Role regenerates on [WARN] click, and ensure Master menu
+    "     additions do not leave unchanged Derived Child roles stuck RED (Master MENU > Child PROFILE)
+    IF lv_child_role = pv_clicked_der OR pt_menu_tcodes IS NOT INITIAL.
+      DATA: lv_cs_col TYPE char10,
+            lv_cs_msg TYPE char200,
+            lv_cs_act TYPE char01,
+            lv_cs_noa TYPE char01.
+      CLEAR: lv_cs_col, lv_cs_msg, lv_cs_act, lv_cs_noa.
+      CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+        EXPORTING
+          activity_group        = lv_child_role
+        IMPORTING
+          message_text          = lv_cs_msg
+          recommended_action    = lv_cs_act
+          led_color             = lv_cs_col
+          no_authorization_data = lv_cs_noa
+        EXCEPTIONS
+          OTHERS                = 1.
+      IF sy-subrc = 0 AND lv_cs_noa <> 'X'.
+        IF pt_menu_tcodes IS NOT INITIAL AND lv_cs_col = 'RED' AND lv_cs_act = 'M'.
+          CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+            EXPORTING
+              activity_group = lv_child_role
+              chk_setting    = space
+              no_dialog      = 'X'
+            EXCEPTIONS
+              OTHERS         = 1.
+          IF sy-subrc = 0.
+            CALL FUNCTION 'PRGN_SET_PROFILE_TIMESTAMP'
+              EXPORTING
+                activity_group = lv_child_role
+              EXCEPTIONS
+                OTHERS         = 0.
+            COMMIT WORK AND WAIT.
+            CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+              EXPORTING
+                activity_group = lv_child_role
+              EXCEPTIONS
+                OTHERS         = 0.
+            lv_has_changes = abap_true.
+          ENDIF.
+        ELSEIF lv_child_role = pv_clicked_der AND lv_cs_col <> 'GREEN'.
+          lv_has_changes = abap_true.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+
+    " 8. Regenerate profile when derived role changed or clicked derived role was non-GREEN
     IF lv_has_changes = abap_true OR lv_child_org_changed = abap_true.
       CLEAR lv_gen_subrc.
       PERFORM generate_role_profile USING lv_child_role ' ' abap_true abap_false
@@ -6072,7 +6766,11 @@ FORM recheck_auths_after_add USING pv_target_role TYPE agr_name
     lv_has_info = abap_true.
   ENDIF.
   IF pv_gen_failed = abap_true.
-    lv_msg = |{ lv_msg } Profile generation had warnings (profile may still be updated).|.
+    IF gv_last_gen_err IS NOT INITIAL.
+      lv_msg = |{ lv_msg } Profile NOT generated ({ gv_last_gen_err }).|.
+    ELSE.
+      lv_msg = |{ lv_msg } Profile was NOT generated (open authorizations or error) - check PFCG!|.
+    ENDIF.
     lv_has_info = abap_true.
   ENDIF.
 
@@ -6087,7 +6785,7 @@ FORM recheck_auths_after_add USING pv_target_role TYPE agr_name
   ENDIF.
 
   IF pv_gen_failed = abap_true.
-    MESSAGE lv_msg TYPE 'S' DISPLAY LIKE 'W'.
+    MESSAGE lv_msg TYPE 'S' DISPLAY LIKE 'E'.
   ELSE.
     MESSAGE lv_msg TYPE 'S'.
   ENDIF.
@@ -6210,6 +6908,33 @@ FORM check_s_user_val_nonorg USING    pv_object TYPE xuobject
     IF sy-subrc <> 0.
       cv_ok  = abap_false.
       cv_err = |No authorization (S_USER_VAL) for { pv_object } / { pv_field } = '{ COND string( WHEN lv_lo IS INITIAL THEN '''''' ELSE pv_low ) }'.|.
+      RETURN.
+    ENDIF.
+  ENDIF.
+
+  " Enforce S_USER_STA for S_START start authorization fields (matching SAP PFCG)
+  IF pv_object = 'S_START' AND ( pv_field = 'AUTHPGMID' OR pv_field = 'AUTHOBJTYP' OR pv_field = 'AUTHOBJNAM' ).
+    DATA(lv_sta_val) = COND xuval( WHEN pv_high IS NOT INITIAL AND lv_hi <> lv_lo THEN '*' ELSE lv_lo ).
+    CASE pv_field.
+      WHEN 'AUTHPGMID'.
+        AUTHORITY-CHECK OBJECT 'S_USER_STA'
+          ID 'AUTHPGMID'  FIELD lv_sta_val
+          ID 'AUTHOBJTYP' DUMMY
+          ID 'AUTHOBJNAM' DUMMY.
+      WHEN 'AUTHOBJTYP'.
+        AUTHORITY-CHECK OBJECT 'S_USER_STA'
+          ID 'AUTHPGMID'  DUMMY
+          ID 'AUTHOBJTYP' FIELD lv_sta_val
+          ID 'AUTHOBJNAM' DUMMY.
+      WHEN 'AUTHOBJNAM'.
+        AUTHORITY-CHECK OBJECT 'S_USER_STA'
+          ID 'AUTHPGMID'  DUMMY
+          ID 'AUTHOBJTYP' DUMMY
+          ID 'AUTHOBJNAM' FIELD lv_sta_val.
+    ENDCASE.
+    IF sy-subrc <> 0.
+      cv_ok  = abap_false.
+      cv_err = |No authorization (S_USER_STA) for S_START / { pv_field } = '{ lv_sta_val }'.|.
       RETURN.
     ENDIF.
   ENDIF.

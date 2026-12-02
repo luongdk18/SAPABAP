@@ -182,6 +182,22 @@ AT SELECTION-SCREEN ON p_file.
 *----------------------------------------------------------------------*
 START-OF-SELECTION.
   PERFORM check_authority.
+  IF p_test = abap_false.
+    CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+      EXCEPTIONS
+        no_automatic_recording  = 1
+        automatic_recording     = 2
+        no_changes_allowed      = 3
+        no_transport_allowed    = 4
+        no_solman_rfc_available = 5
+        rfc_error               = 6
+        OTHERS                  = 7.
+    IF sy-subrc = 3.
+      MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'E'.
+    ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+      MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'E'.
+    ENDIF.
+  ENDIF.
   PERFORM load_usorg_mapping.
   PERFORM upload_and_parse_file.
   PERFORM aggregate_input_data.
@@ -627,35 +643,50 @@ FORM aggregate_input_data.
       lv_high_str = condense( lv_high_str ).
     ENDIF.
 
+    " Re-normalize empty-quote literal after formula stripping or inline range split
+    IF lv_low_str = '''''' OR lv_low_str = ''' '''.
+      lv_low_str = ''' '''.
+    ENDIF.
+    IF lv_high_str = '''''' OR lv_high_str = ''' '''.
+      lv_high_str = ''' '''.
+    ENDIF.
+
     " Skip genuinely blank CSV value rows (avoid wiping existing values in Sync mode)
     IF lv_low_str IS INITIAL AND lv_high_str IS INITIAL.
       CONTINUE.
     ENDIF.
 
-    " Strict ACTVT validation (matches 03C rules: uppercase, <=2 chars, no wildcard ranges)
-    IF lv_field = 'ACTVT'.
-      lv_low_str  = to_upper( lv_low_str ).
-      lv_high_str = to_upper( lv_high_str ).
-      DATA(lv_act_inv_rsn) = ``.
-      IF strlen( lv_low_str ) > 2 OR ( lv_high_str IS NOT INITIAL AND strlen( lv_high_str ) > 2 ).
-        lv_act_inv_rsn = |ACTVT value exceeds 2 characters for '{ lv_obj_fld }'. Skipped.|.
-      ELSEIF lv_high_str IS NOT INITIAL AND ( lv_low_str IS INITIAL OR lv_low_str CA '*+' OR lv_high_str CA '*+' ).
-        lv_act_inv_rsn = |Invalid or wildcard ACTVT range for '{ lv_obj_fld }'. Skipped.|.
-      ELSEIF lv_high_str IS NOT INITIAL AND lv_low_str > lv_high_str.
-        lv_act_inv_rsn = |Invalid ACTVT range '{ lv_low_str }-{ lv_high_str }' (low > high) for '{ lv_obj_fld }'. Skipped.|.
-      ENDIF.
-      IF lv_act_inv_rsn IS NOT INITIAL.
-        DATA(lv_act_key) = |{ lv_obj_fld }={ lv_low_str }-{ lv_high_str }|.
-        READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_act_key TRANSPORTING NO FIELDS.
-        IF sy-subrc <> 0.
-          APPEND VALUE ty_invalid_item(
-            agr_name = lv_role_raw
-            item     = lv_act_key
-            reason   = lv_act_inv_rsn
-          ) TO gt_invalid_items.
+    " Strict ACTVT / PS_ACTVT normalization & length validation
+    DATA(lv_act_inv_rsn) = ``.
+    IF lv_field = 'ACTVT' OR lv_field = 'PS_ACTVT'.
+      IF lv_low_str <> ''' '''.
+        lv_low_str = to_upper( lv_low_str ).
+        IF strlen( lv_low_str ) = 1 AND lv_low_str CO '0123456789'.
+          lv_low_str = |0{ lv_low_str }|.
         ENDIF.
-        CONTINUE.
       ENDIF.
+      IF lv_high_str IS NOT INITIAL AND lv_high_str <> ''' '''.
+        lv_high_str = to_upper( lv_high_str ).
+        IF strlen( lv_high_str ) = 1 AND lv_high_str CO '0123456789'.
+          lv_high_str = |0{ lv_high_str }|.
+        ENDIF.
+      ENDIF.
+      IF ( lv_low_str <> ''' ''' AND strlen( lv_low_str ) > 2 )
+         OR ( lv_high_str IS NOT INITIAL AND lv_high_str <> ''' ''' AND strlen( lv_high_str ) > 2 ).
+        lv_act_inv_rsn = |{ lv_field } value exceeds 2 characters for '{ lv_obj_fld }'. Skipped.|.
+      ENDIF.
+    ENDIF.
+    IF lv_act_inv_rsn IS NOT INITIAL.
+      DATA(lv_act_key) = |{ lv_obj_fld }={ lv_low_str }-{ lv_high_str }|.
+      READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_act_key TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        APPEND VALUE ty_invalid_item(
+          agr_name = lv_role_raw
+          item     = lv_act_key
+          reason   = lv_act_inv_rsn
+        ) TO gt_invalid_items.
+      ENDIF.
+      CONTINUE.
     ENDIF.
 
     IF lv_object = 'S_START' AND ( lv_field = 'AUTHPGMID' OR lv_field = 'AUTHOBJTYP' ).
@@ -721,6 +752,31 @@ FORM aggregate_input_data.
           IMPORTING
             output = lv_alpha_obj_10.
         lv_high_str = lv_alpha_obj_10.
+      ENDIF.
+    ENDIF.
+
+    " Generic range-integrity validation AFTER uppercase & ALPHA padding so numeric ranges compare accurately
+    IF lv_high_str IS NOT INITIAL.
+      DATA(lv_lo_cmp) = COND string( WHEN lv_low_str  = ''' ''' THEN ` ` ELSE lv_low_str ).
+      DATA(lv_hi_cmp) = COND string( WHEN lv_high_str = ''' ''' THEN ` ` ELSE lv_high_str ).
+      CLEAR lv_act_inv_rsn.
+      IF lv_low_str IS INITIAL OR lv_low_str CA '*+' OR lv_high_str CA '*+'
+         OR lv_low_str CS ' - ' OR lv_high_str CS ' - '.
+        lv_act_inv_rsn = |Invalid or wildcard range for '{ lv_obj_fld }'. Skipped.|.
+      ELSEIF lv_lo_cmp > lv_hi_cmp.
+        lv_act_inv_rsn = |Invalid range '{ lv_low_str }-{ lv_high_str }' (low > high) for '{ lv_obj_fld }'. Skipped.|.
+      ENDIF.
+      IF lv_act_inv_rsn IS NOT INITIAL.
+        DATA(lv_rng_key) = |{ lv_obj_fld }={ lv_low_str }-{ lv_high_str }|.
+        READ TABLE gt_invalid_items WITH KEY agr_name = lv_role_raw item = lv_rng_key TRANSPORTING NO FIELDS.
+        IF sy-subrc <> 0.
+          APPEND VALUE ty_invalid_item(
+            agr_name = lv_role_raw
+            item     = lv_rng_key
+            reason   = lv_act_inv_rsn
+          ) TO gt_invalid_items.
+        ENDIF.
+        CONTINUE.
       ENDIF.
     ENDIF.
 
@@ -917,11 +973,13 @@ FORM process_object_update.
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
         EXPORTING
           activity_group          = ls_role-agr_name
+          chk_setting             = space
           no_dialog               = 'X'
         EXCEPTIONS
           foreign_lock            = 1
-          transport_check_problem = 2
-          OTHERS                  = 3.
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
       IF sy-subrc <> 0.
         ls_res-status  = gc_status_err.
         ls_res-action  = 'ERROR'.
@@ -1485,25 +1543,6 @@ FORM process_object_update.
         CONTINUE.
       ENDIF.
 
-      IF lv_enq_held = abap_false.
-        CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
-          EXPORTING
-            activity_group          = ls_role-agr_name
-            no_dialog               = 'X'
-          EXCEPTIONS
-            foreign_lock            = 1
-            transport_check_problem = 2
-            OTHERS                  = 3.
-
-        IF sy-subrc <> 0.
-          ls_res-status  = gc_status_err.
-          ls_res-action  = 'ERROR'.
-          ls_res-message = |Role '{ ls_role-agr_name }' is locked or cannot be enqueued (sy-subrc = { sy-subrc }).|.
-          APPEND ls_res TO gt_results.
-          CONTINUE.
-        ENDIF.
-      ENDIF.
-
       CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
 
       CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
@@ -1531,6 +1570,12 @@ FORM process_object_update.
       ENDIF.
 
       IF lv_save_err IS INITIAL.
+        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+          EXPORTING
+            activity_group = ls_role-agr_name
+            no_commit      = 'X'
+          EXCEPTIONS
+            OTHERS         = 0.
         CALL FUNCTION 'PRGN_UPDATE_DATABASE'
           EXCEPTIONS
             OTHERS = 1.
@@ -1540,19 +1585,13 @@ FORM process_object_update.
       ENDIF.
 
       IF lv_save_err IS INITIAL.
-        CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
-          EXPORTING
-            activity_group = ls_role-agr_name
-            no_commit      = 'X'
-          EXCEPTIONS
-            OTHERS         = 0.
         COMMIT WORK AND WAIT.
       ELSE.
         ROLLBACK WORK.
         CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
       ENDIF.
 
-      " Crucial: Always DEQUEUE before SUPRN_DARK_MANIPULATE_PROFILE
+      " Clear PRGN_AUTH cache after COMMIT/ROLLBACK drops _scope = '2' lock
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
         EXPORTING
           activity_group = ls_role-agr_name
@@ -1847,6 +1886,36 @@ FORM val_covers USING    iv_ilow  TYPE xuval
     ev_cov = xsdbool( iv_ilow = iv_clow AND iv_ihigh = iv_chigh ).
     RETURN.
   ENDIF.
+  " Handle quoted-blank literal ''' ''' / '''''' explicitly (represents space, not 3-char string)
+  IF iv_clow = ''' ''' OR iv_clow = ''''''.
+    IF iv_chigh IS INITIAL.
+      IF ( ( iv_ilow = ''' ''' OR iv_ilow = '''''' ) AND iv_ihigh IS INITIAL )
+         OR ( iv_ilow = '*' AND iv_ihigh IS INITIAL )
+         OR ( iv_ihigh IS NOT INITIAL
+              AND ( iv_ilow = ''' ''' OR iv_ilow = '''''' OR iv_ilow IS INITIAL ) ).
+        ev_cov = abap_true.
+      ENDIF.
+    ELSEIF iv_ilow = '*' AND iv_ihigh IS INITIAL.
+      ev_cov = abap_true.
+    ELSEIF iv_ihigh IS NOT INITIAL
+           AND ( iv_ilow = ''' ''' OR iv_ilow = '''''' OR iv_ilow IS INITIAL )
+           AND NOT ( iv_chigh CA '*+' )
+           AND iv_chigh <= iv_ihigh.
+      ev_cov = abap_true.
+    ENDIF.
+    RETURN.
+  ENDIF.
+  IF iv_ilow = ''' ''' OR iv_ilow = ''''''.
+    IF iv_ihigh IS NOT INITIAL AND NOT ( iv_clow CA '*+' OR iv_chigh CA '*+' ).
+      IF iv_chigh IS INITIAL OR iv_clow <= iv_chigh.
+        DATA(lv_c_hi_b) = COND xuval( WHEN iv_chigh IS INITIAL THEN iv_clow ELSE iv_chigh ).
+        IF lv_c_hi_b <= iv_ihigh.
+          ev_cov = abap_true.
+        ENDIF.
+      ENDIF.
+    ENDIF.
+    RETURN.
+  ENDIF.
   IF iv_ilow = iv_clow AND iv_ihigh = iv_chigh.
     ev_cov = abap_true.
   ELSEIF iv_ilow = '*' AND iv_ihigh IS INITIAL.
@@ -1855,16 +1924,21 @@ FORM val_covers USING    iv_ilow  TYPE xuval
     IF iv_clow CA '*+' OR iv_chigh CA '*+'.
       RETURN.
     ENDIF.
+    IF iv_chigh IS NOT INITIAL AND iv_clow > iv_chigh.
+      RETURN.
+    ENDIF.
     DATA(lv_c_hi) = COND xuval( WHEN iv_chigh IS INITIAL THEN iv_clow ELSE iv_chigh ).
     IF iv_clow >= iv_ilow AND lv_c_hi <= iv_ihigh.
       ev_cov = abap_true.
     ENDIF.
   ELSEIF iv_ilow CA '*+' AND iv_chigh IS INITIAL.
     IF NOT ( iv_clow CA '*+' ).
-      " Guard case-sensitive values (e.g. S_DATASET-FILENAME): ABAP CP is case-insensitive
+      " Guard case-sensitive values (ABAP CP is case-insensitive) and escape '#' (literal in SAP auth)
+      DATA(lv_cp_pat) = CONV string( iv_ilow ).
+      REPLACE ALL OCCURRENCES OF '#' IN lv_cp_pat WITH '##'.
       IF iv_clow = to_upper( CONV string( iv_clow ) )
          AND iv_ilow = to_upper( CONV string( iv_ilow ) )
-         AND iv_clow CP iv_ilow.
+         AND CONV string( iv_clow ) CP lv_cp_pat.
         ev_cov = abap_true.
       ENDIF.
     ELSE.
@@ -3377,7 +3451,8 @@ FORM check_obj_val_auth USING    pv_object TYPE xuobject
       cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field }.|.
       RETURN.
     ENDIF.
-    IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo = '*'.
+    IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo ) OR lv_lo = '*'
+       OR ( lv_lo CA '*+' AND sy-fdpos = 0 ).
       AUTHORITY-CHECK OBJECT 'S_USER_TCD'
         ID 'TCD' FIELD '*'.
       IF sy-subrc <> 0.
@@ -3393,6 +3468,42 @@ FORM check_obj_val_auth USING    pv_object TYPE xuobject
         cv_msg   = |No authorization (S_USER_TCD) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
         RETURN.
       ENDIF.
+      IF lv_lo CA '*+' AND sy-fdpos > 0.
+        DATA: lv_tcd_min TYPE xuval,
+              lv_tcd_max TYPE xuval.
+        IF lv_lo CS '*'.
+          DATA(lv_tcd_pos) = sy-fdpos.
+          IF lv_tcd_pos >= 20.
+            lv_tcd_min = '*'.
+            lv_tcd_max = '*'.
+          ELSE.
+            DATA(lv_tcd_p1) = substring( val = lv_lo off = 0 len = lv_tcd_pos ).
+            DATA(lv_tcd_p2) = lv_tcd_p1.
+            REPLACE ALL OCCURRENCES OF '+' IN lv_tcd_p1 WITH '!'.
+            REPLACE ALL OCCURRENCES OF '+' IN lv_tcd_p2 WITH '~'.
+            lv_tcd_min = |{ lv_tcd_p1 }!|.
+            lv_tcd_max = |{ lv_tcd_p2 }{ repeat( val = '~' occ = 20 - lv_tcd_pos ) }|.
+          ENDIF.
+        ELSE.
+          DATA(lv_tcd_s1) = CONV string( lv_lo ).
+          DATA(lv_tcd_s2) = CONV string( lv_lo ).
+          REPLACE ALL OCCURRENCES OF '+' IN lv_tcd_s1 WITH '!'.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_tcd_s2 WITH '~'.
+          lv_tcd_min = lv_tcd_s1.
+          lv_tcd_max = lv_tcd_s2.
+        ENDIF.
+        AUTHORITY-CHECK OBJECT 'S_USER_TCD'
+          ID 'TCD' FIELD lv_tcd_min.
+        IF sy-subrc = 0.
+          AUTHORITY-CHECK OBJECT 'S_USER_TCD'
+            ID 'TCD' FIELD lv_tcd_max.
+        ENDIF.
+        IF sy-subrc <> 0.
+          cv_abort = abap_true.
+          cv_msg   = |No authorization (S_USER_TCD wildcard range) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
+          RETURN.
+        ENDIF.
+      ENDIF.
     ENDIF.
   ELSE.
     AUTHORITY-CHECK OBJECT 'S_USER_VAL'
@@ -3404,14 +3515,15 @@ FORM check_obj_val_auth USING    pv_object TYPE xuobject
       cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field }.|.
       RETURN.
     ENDIF.
-    IF pv_high IS NOT INITIAL AND lv_hi <> lv_lo.
+    IF ( pv_high IS NOT INITIAL AND lv_hi <> lv_lo )
+       OR ( lv_lo CA '*+' AND sy-fdpos = 0 ).
       AUTHORITY-CHECK OBJECT 'S_USER_VAL'
         ID 'OBJECT'     FIELD pv_object
         ID 'AUTH_FIELD' FIELD pv_field
         ID 'AUTH_VALUE' FIELD '*'.
       IF sy-subrc <> 0.
         cv_abort = abap_true.
-        cv_msg   = |No authorization (S_USER_VAL '*') for interval { pv_object }-{ pv_field } [{ pv_low }-{ pv_high }].|.
+        cv_msg   = |No authorization (S_USER_VAL '*') for { pv_object }-{ pv_field } [{ pv_low }-{ pv_high }].|.
         RETURN.
       ENDIF.
     ELSE.
@@ -3423,6 +3535,46 @@ FORM check_obj_val_auth USING    pv_object TYPE xuobject
         cv_abort = abap_true.
         cv_msg   = |No authorization (S_USER_VAL) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
         RETURN.
+      ENDIF.
+      IF lv_lo CA '*+' AND sy-fdpos > 0.
+        DATA: lv_val_min TYPE xuval,
+              lv_val_max TYPE xuval.
+        IF lv_lo CS '*'.
+          DATA(lv_val_pos) = sy-fdpos.
+          IF lv_val_pos >= 40.
+            lv_val_min = '*'.
+            lv_val_max = '*'.
+          ELSE.
+            DATA(lv_val_p1) = substring( val = lv_lo off = 0 len = lv_val_pos ).
+            DATA(lv_val_p2) = lv_val_p1.
+            REPLACE ALL OCCURRENCES OF '+' IN lv_val_p1 WITH '!'.
+            REPLACE ALL OCCURRENCES OF '+' IN lv_val_p2 WITH '~'.
+            lv_val_min = |{ lv_val_p1 }!|.
+            lv_val_max = |{ lv_val_p2 }{ repeat( val = '~' occ = 40 - lv_val_pos ) }|.
+          ENDIF.
+        ELSE.
+          DATA(lv_val_s1) = CONV string( lv_lo ).
+          DATA(lv_val_s2) = CONV string( lv_lo ).
+          REPLACE ALL OCCURRENCES OF '+' IN lv_val_s1 WITH '!'.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_val_s2 WITH '~'.
+          lv_val_min = lv_val_s1.
+          lv_val_max = lv_val_s2.
+        ENDIF.
+        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+          ID 'OBJECT'     FIELD pv_object
+          ID 'AUTH_FIELD' FIELD pv_field
+          ID 'AUTH_VALUE' FIELD lv_val_min.
+        IF sy-subrc = 0.
+          AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+            ID 'OBJECT'     FIELD pv_object
+            ID 'AUTH_FIELD' FIELD pv_field
+            ID 'AUTH_VALUE' FIELD lv_val_max.
+        ENDIF.
+        IF sy-subrc <> 0.
+          cv_abort = abap_true.
+          cv_msg   = |No authorization (S_USER_VAL wildcard range) for { pv_object }-{ pv_field } = '{ pv_low }'.|.
+          RETURN.
+        ENDIF.
       ENDIF.
     ENDIF.
   ENDIF.
@@ -3610,14 +3762,121 @@ FORM exec_s_user_sta_check USING    iv_p     TYPE xuval
                                     iv_t     TYPE xuval
                                     iv_n     TYPE xuval
                            CHANGING ev_subrc TYPE sysubrc.
-  DATA: lv_p4  TYPE authpgmid,
-        lv_t4  TYPE authobjtyp,
-        lv_n40 TYPE authobjnam.
+  DATA: lv_p_eff TYPE xuval,
+        lv_t_eff TYPE xuval,
+        lv_n_eff TYPE xuval,
+        lv_p_min TYPE xuval,
+        lv_p_max TYPE xuval,
+        lv_t_min TYPE xuval,
+        lv_t_max TYPE xuval,
+        lv_n_min TYPE xuval,
+        lv_n_max TYPE xuval,
+        lv_w_chk TYPE abap_bool.
 
   IF strlen( condense( CONV string( iv_p ) ) ) > 4 OR strlen( condense( CONV string( iv_t ) ) ) > 4.
     ev_subrc = 12.
     RETURN.
   ENDIF.
+
+  " Guard wildcard bypasses on S_USER_STA (leading * / + -> '*', partial * / + -> min/max probes)
+  lv_p_eff = iv_p. lv_p_min = iv_p. lv_p_max = iv_p.
+  lv_t_eff = iv_t. lv_t_min = iv_t. lv_t_max = iv_t.
+  lv_n_eff = iv_n. lv_n_min = iv_n. lv_n_max = iv_n.
+
+  IF lv_p_eff CA '*+'.
+    IF sy-fdpos = 0.
+      lv_p_eff = '*'. lv_p_min = '*'. lv_p_max = '*'.
+    ELSE.
+      lv_w_chk = abap_true.
+      IF lv_p_eff CS '*'.
+        DATA(lv_p_pos) = sy-fdpos.
+        IF lv_p_pos >= 4.
+          lv_p_min = '*'. lv_p_max = '*'.
+        ELSE.
+          DATA(lv_pp1) = substring( val = lv_p_eff off = 0 len = lv_p_pos ).
+          DATA(lv_pp2) = lv_pp1.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_pp1 WITH '!'.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_pp2 WITH '~'.
+          lv_p_min = |{ lv_pp1 }!|.
+          lv_p_max = |{ lv_pp2 }{ repeat( val = '~' occ = 4 - lv_p_pos ) }|.
+        ENDIF.
+      ELSE.
+        DATA(lv_ps1) = CONV string( lv_p_eff ). DATA(lv_ps2) = CONV string( lv_p_eff ).
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ps1 WITH '!'.
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ps2 WITH '~'.
+        lv_p_min = lv_ps1. lv_p_max = lv_ps2.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  IF lv_t_eff CA '*+'.
+    IF sy-fdpos = 0.
+      lv_t_eff = '*'. lv_t_min = '*'. lv_t_max = '*'.
+    ELSE.
+      lv_w_chk = abap_true.
+      IF lv_t_eff CS '*'.
+        DATA(lv_t_pos) = sy-fdpos.
+        IF lv_t_pos >= 4.
+          lv_t_min = '*'. lv_t_max = '*'.
+        ELSE.
+          DATA(lv_tp1) = substring( val = lv_t_eff off = 0 len = lv_t_pos ).
+          DATA(lv_tp2) = lv_tp1.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_tp1 WITH '!'.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_tp2 WITH '~'.
+          lv_t_min = |{ lv_tp1 }!|.
+          lv_t_max = |{ lv_tp2 }{ repeat( val = '~' occ = 4 - lv_t_pos ) }|.
+        ENDIF.
+      ELSE.
+        DATA(lv_ts1) = CONV string( lv_t_eff ). DATA(lv_ts2) = CONV string( lv_t_eff ).
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ts1 WITH '!'.
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ts2 WITH '~'.
+        lv_t_min = lv_ts1. lv_t_max = lv_ts2.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  IF lv_n_eff CA '*+'.
+    IF sy-fdpos = 0.
+      lv_n_eff = '*'. lv_n_min = '*'. lv_n_max = '*'.
+    ELSE.
+      lv_w_chk = abap_true.
+      IF lv_n_eff CS '*'.
+        DATA(lv_n_pos) = sy-fdpos.
+        IF lv_n_pos >= 40.
+          lv_n_min = '*'. lv_n_max = '*'.
+        ELSE.
+          DATA(lv_np1) = substring( val = lv_n_eff off = 0 len = lv_n_pos ).
+          DATA(lv_np2) = lv_np1.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_np1 WITH '!'.
+          REPLACE ALL OCCURRENCES OF '+' IN lv_np2 WITH '~'.
+          lv_n_min = |{ lv_np1 }!|.
+          lv_n_max = |{ lv_np2 }{ repeat( val = '~' occ = 40 - lv_n_pos ) }|.
+        ENDIF.
+      ELSE.
+        DATA(lv_ns1) = CONV string( lv_n_eff ). DATA(lv_ns2) = CONV string( lv_n_eff ).
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ns1 WITH '!'.
+        REPLACE ALL OCCURRENCES OF '+' IN lv_ns2 WITH '~'.
+        lv_n_min = lv_ns1. lv_n_max = lv_ns2.
+      ENDIF.
+    ENDIF.
+  ENDIF.
+
+  PERFORM exec_s_user_sta_raw USING lv_p_eff lv_t_eff lv_n_eff CHANGING ev_subrc.
+  IF ev_subrc = 0 AND lv_w_chk = abap_true.
+    PERFORM exec_s_user_sta_raw USING lv_p_min lv_t_min lv_n_min CHANGING ev_subrc.
+    IF ev_subrc = 0.
+      PERFORM exec_s_user_sta_raw USING lv_p_max lv_t_max lv_n_max CHANGING ev_subrc.
+    ENDIF.
+  ENDIF.
+ENDFORM.
+
+FORM exec_s_user_sta_raw USING    iv_p     TYPE xuval
+                                  iv_t     TYPE xuval
+                                  iv_n     TYPE xuval
+                         CHANGING ev_subrc TYPE sysubrc.
+  DATA: lv_p4  TYPE authpgmid,
+        lv_t4  TYPE authobjtyp,
+        lv_n40 TYPE authobjnam.
 
   lv_p4  = iv_p.
   lv_t4  = iv_t.
@@ -3734,6 +3993,33 @@ FORM gen_and_check_role_profile USING    iv_role      TYPE agr_name
   DATA: lt_bapiret TYPE STANDARD TABLE OF bapiret2.
   CLEAR: ev_gen_subrc, ev_gen_err, ev_profile, ev_chk_color, ev_chk_msg, lt_bapiret.
 
+  " Acquire lock before SUPRN_DARK_MANIPULATE_PROFILE (matching SAP PRGN_AUTO_GENERATE_PROFILE_NEW)
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group          = iv_role
+      chk_setting             = space
+      no_dialog               = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    ev_gen_subrc = sy-subrc.
+    ev_gen_err   = |Role '{ iv_role }' is locked or cannot be enqueued for profile generation (sy-subrc = { sy-subrc }).|.
+    SELECT SINGLE profile FROM agr_1016 INTO @ev_profile
+      WHERE agr_name = @iv_role.
+    CALL FUNCTION 'PRGN_CHECK_PROFILE_STATUS'
+      EXPORTING
+        activity_group = iv_role
+      IMPORTING
+        message_text   = ev_chk_msg
+        led_color      = ev_chk_color
+      EXCEPTIONS
+        OTHERS         = 1.
+    RETURN.
+  ENDIF.
+
   CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
     EXPORTING
       activity_group        = iv_role
@@ -3788,6 +4074,12 @@ FORM gen_and_check_role_profile USING    iv_role      TYPE agr_name
     ROLLBACK WORK.
     CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
   ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = iv_role
+    EXCEPTIONS
+      OTHERS         = 0.
 
   SELECT SINGLE profile FROM agr_1016 INTO @ev_profile
     WHERE agr_name = @iv_role.

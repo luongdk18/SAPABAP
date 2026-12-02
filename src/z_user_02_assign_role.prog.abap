@@ -416,11 +416,12 @@ FORM detect_csv_delimiter USING    iv_line  TYPE string
         lv_cnt_semi TYPE i,
         lv_cnt_com  TYPE i.
 
+  DATA(lv_at_start) = abap_true.
   lv_len = strlen( iv_line ).
   lv_pos = 0.
   WHILE lv_pos < lv_len.
     lv_char = substring( val = iv_line off = lv_pos len = 1 ).
-    IF lv_char = '"'.
+    IF lv_char = '"' AND ( lv_in_q = abap_true OR lv_at_start = abap_true ).
       IF lv_in_q = abap_true AND lv_pos + 1 < lv_len.
         lv_next = substring( val = iv_line off = lv_pos + 1 len = 1 ).
         IF lv_next = '"'.
@@ -429,13 +430,19 @@ FORM detect_csv_delimiter USING    iv_line  TYPE string
         ENDIF.
       ENDIF.
       lv_in_q = xsdbool( lv_in_q = abap_false ).
+      lv_at_start = abap_false.
     ELSEIF lv_in_q = abap_false.
       IF lv_char = cl_abap_char_utilities=>horizontal_tab.
         lv_cnt_tab = lv_cnt_tab + 1.
+        lv_at_start = abap_true.
       ELSEIF lv_char = ';'.
         lv_cnt_semi = lv_cnt_semi + 1.
+        lv_at_start = abap_true.
       ELSEIF lv_char = ','.
         lv_cnt_com = lv_cnt_com + 1.
+        lv_at_start = abap_true.
+      ELSE.
+        lv_at_start = abap_false.
       ENDIF.
     ENDIF.
     lv_pos = lv_pos + 1.
@@ -478,7 +485,7 @@ FORM parse_csv_line USING    iv_line  TYPE string
   WHILE lv_idx < lv_len.
     lv_char = substring( val = iv_line off = lv_idx len = 1 ).
 
-    IF lv_char = '"'.
+    IF lv_char = '"' AND ( lv_in_q = abap_true OR lv_cur IS INITIAL ).
       IF lv_in_q = abap_true.
         IF lv_idx + 1 < lv_len.
           lv_next = substring( val = iv_line off = lv_idx + 1 len = 1 ).
@@ -912,6 +919,36 @@ FORM process_assignments.
     SORT lt_actgroups BY agr_name from_dat to_dat.
     DELETE ADJACENT DUPLICATES FROM lt_actgroups COMPARING agr_name from_dat to_dat.
 
+    " Per-role S_USER_AGR (ACTVT 22) check across all roles being added, removed, or deduplicated
+    " (ensures Simulation Mode matches live BAPI_USER_ACTGROUPS_ASSIGN authorization behavior)
+    DATA: lt_auth_chk_roles TYPE STANDARD TABLE OF agr_name,
+          lv_denied_roles   TYPE string.
+    CLEAR: lt_auth_chk_roles, lv_denied_roles.
+    APPEND LINES OF lt_roles_to_add TO lt_auth_chk_roles.
+    APPEND LINES OF lt_roles_to_del TO lt_auth_chk_roles.
+    APPEND LINES OF lt_roles_dedup  TO lt_auth_chk_roles.
+    SORT lt_auth_chk_roles.
+    DELETE ADJACENT DUPLICATES FROM lt_auth_chk_roles.
+    LOOP AT lt_auth_chk_roles INTO DATA(lv_chk_agr).
+      AUTHORITY-CHECK OBJECT 'S_USER_AGR'
+        ID 'ACT_GROUP' FIELD lv_chk_agr
+        ID 'ACTVT'     FIELD '22'.
+      IF sy-subrc <> 0.
+        IF lv_denied_roles IS INITIAL.
+          lv_denied_roles = lv_chk_agr.
+        ELSE.
+          lv_denied_roles = |{ lv_denied_roles }, { lv_chk_agr }|.
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+    IF lv_denied_roles IS NOT INITIAL.
+      ls_res-status  = gc_status_err.
+      ls_res-action  = 'ERROR'.
+      ls_res-message = |No authorization (S_USER_AGR, ACTVT 22) to assign/revoke role(s): [{ lv_denied_roles }].|.
+      APPEND ls_res TO gt_results.
+      CONTINUE.
+    ENDIF.
+
     " Format counts and string summaries
     ls_res-roles_add_cnt  = lines( lt_roles_to_add ).
     ls_res-roles_del_cnt  = lines( lt_roles_to_del ).
@@ -1030,8 +1067,9 @@ FORM process_assignments.
             activitygroups = lt_actgroups
             return         = lt_return.
 
+        DATA lv_warnmsg TYPE string.
         PERFORM format_return_messages USING lt_return
-                                       CHANGING lv_errmsg lv_has_err.
+                                       CHANGING lv_errmsg lv_warnmsg lv_has_err.
 
         IF lv_has_err = abap_true.
           CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
@@ -1063,9 +1101,9 @@ FORM process_assignments.
                           && |Kept { ls_res-roles_keep_cnt }. Total active: { ls_res-assigned_cnt }.|.
           ENDIF.
 
-          IF lv_errmsg IS NOT INITIAL.
+          IF lv_warnmsg IS NOT INITIAL.
             ls_res-status  = gc_status_warn.
-            ls_res-message = |{ ls_res-message } BAPI Warning: { lv_errmsg }|.
+            ls_res-message = |{ ls_res-message } BAPI Warning: { lv_warnmsg }|.
           ENDIF.
           IF lt_miss_roles IS NOT INITIAL.
             ls_res-status  = gc_status_warn.
@@ -1081,27 +1119,38 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form format_return_messages
 *&---------------------------------------------------------------------*
-FORM format_return_messages USING    it_return  TYPE bapiret2_t
-                            CHANGING ev_message TYPE string
-                                     ev_error   TYPE abap_bool.
+FORM format_return_messages USING    it_return   TYPE bapiret2_t
+                            CHANGING ev_message  TYPE string
+                                     ev_warn_msg TYPE string
+                                     ev_error    TYPE abap_bool.
   DATA: ls_ret TYPE bapiret2,
         lv_txt TYPE string.
 
-  CLEAR: ev_message, ev_error.
+  CLEAR: ev_message, ev_warn_msg, ev_error.
 
   LOOP AT it_return INTO ls_ret.
-    IF ls_ret-type = 'E' OR ls_ret-type = 'A'.
+    IF ls_ret-type = 'E' OR ls_ret-type = 'A' OR ls_ret-type = 'X'.
       ev_error = abap_true.
     ENDIF.
 
     lv_txt = ls_ret-message.
     IF lv_txt IS INITIAL AND ls_ret-id IS NOT INITIAL.
-      MESSAGE ID ls_ret-id TYPE ls_ret-type NUMBER ls_ret-number
+      MESSAGE ID ls_ret-id TYPE 'S' NUMBER ls_ret-number
         WITH ls_ret-message_v1 ls_ret-message_v2 ls_ret-message_v3 ls_ret-message_v4
         INTO lv_txt.
     ENDIF.
+    IF lv_txt IS INITIAL AND ( ls_ret-type = 'E' OR ls_ret-type = 'A' OR ls_ret-type = 'X' ).
+      lv_txt = |BAPI { ls_ret-type } ({ ls_ret-id }/{ ls_ret-number })|.
+    ENDIF.
 
     IF lv_txt IS NOT INITIAL.
+      IF ls_ret-type = 'W'.
+        IF ev_warn_msg IS INITIAL.
+          ev_warn_msg = lv_txt.
+        ELSE.
+          ev_warn_msg = ev_warn_msg && ' | ' && lv_txt.
+        ENDIF.
+      ENDIF.
       IF ev_message IS INITIAL.
         ev_message = lv_txt.
       ELSE.

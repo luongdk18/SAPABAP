@@ -329,11 +329,12 @@ FORM detect_csv_delimiter USING    iv_line  TYPE string
         lv_cnt_semi TYPE i,
         lv_cnt_com  TYPE i.
 
+  DATA(lv_at_start) = abap_true.
   lv_len = strlen( iv_line ).
   lv_pos = 0.
   WHILE lv_pos < lv_len.
     lv_char = substring( val = iv_line off = lv_pos len = 1 ).
-    IF lv_char = '"'.
+    IF lv_char = '"' AND ( lv_in_q = abap_true OR lv_at_start = abap_true ).
       IF lv_in_q = abap_true AND lv_pos + 1 < lv_len.
         lv_next = substring( val = iv_line off = lv_pos + 1 len = 1 ).
         IF lv_next = '"'.
@@ -342,13 +343,19 @@ FORM detect_csv_delimiter USING    iv_line  TYPE string
         ENDIF.
       ENDIF.
       lv_in_q = xsdbool( lv_in_q = abap_false ).
+      lv_at_start = abap_false.
     ELSEIF lv_in_q = abap_false.
       IF lv_char = cl_abap_char_utilities=>horizontal_tab.
         lv_cnt_tab = lv_cnt_tab + 1.
+        lv_at_start = abap_true.
       ELSEIF lv_char = ';'.
         lv_cnt_semi = lv_cnt_semi + 1.
+        lv_at_start = abap_true.
       ELSEIF lv_char = ','.
         lv_cnt_com = lv_cnt_com + 1.
+        lv_at_start = abap_true.
+      ELSE.
+        lv_at_start = abap_false.
       ENDIF.
     ENDIF.
     lv_pos = lv_pos + 1.
@@ -392,7 +399,7 @@ FORM parse_csv_line USING    iv_line  TYPE string
   WHILE lv_idx < lv_len.
     lv_char = substring( val = iv_line off = lv_idx len = 1 ).
 
-    IF lv_char = '"'.
+    IF lv_char = '"' AND ( lv_in_q = abap_true OR lv_cur IS INITIAL ).
       IF lv_in_q = abap_true.
         IF lv_idx + 1 < lv_len.
           lv_next = substring( val = iv_line off = lv_idx + 1 len = 1 ).
@@ -1356,12 +1363,22 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 FORM format_bapi_message USING    it_bapiret TYPE bapiret2_t
                          CHANGING cv_msg     TYPE string.
+  DATA lv_txt TYPE string.
   CLEAR cv_msg.
   LOOP AT it_bapiret INTO DATA(ls_bapi) WHERE type CA 'EAXW'.
+    lv_txt = ls_bapi-message.
+    IF lv_txt IS INITIAL AND ls_bapi-id IS NOT INITIAL.
+      MESSAGE ID ls_bapi-id TYPE ls_bapi-type NUMBER ls_bapi-number
+        WITH ls_bapi-message_v1 ls_bapi-message_v2 ls_bapi-message_v3 ls_bapi-message_v4
+        INTO lv_txt.
+    ENDIF.
+    IF lv_txt IS INITIAL.
+      lv_txt = |BAPI { ls_bapi-type } ({ ls_bapi-id }/{ ls_bapi-number })|.
+    ENDIF.
     IF cv_msg IS INITIAL.
-      cv_msg = ls_bapi-message.
+      cv_msg = lv_txt.
     ELSE.
-      CONCATENATE cv_msg '|' ls_bapi-message INTO cv_msg SEPARATED BY space.
+      CONCATENATE cv_msg '|' lv_txt INTO cv_msg SEPARATED BY space.
     ENDIF.
   ENDLOOP.
 ENDFORM.
@@ -1410,11 +1427,21 @@ FORM set_role_description USING    iv_agr_name      TYPE agr_name
       OTHERS                        = 6.
   lv_rc = sy-subrc.
 
+  DATA lv_r_txt TYPE string.
   LOOP AT lt_ret INTO DATA(ls_r) WHERE type CA 'EAXW'.
+    lv_r_txt = ls_r-message.
+    IF lv_r_txt IS INITIAL AND ls_r-id IS NOT INITIAL.
+      MESSAGE ID ls_r-id TYPE ls_r-type NUMBER ls_r-number
+        WITH ls_r-message_v1 ls_r-message_v2 ls_r-message_v3 ls_r-message_v4
+        INTO lv_r_txt.
+    ENDIF.
+    IF lv_r_txt IS INITIAL.
+      lv_r_txt = |PRGN_RFC_CHANGE_TEXTS { ls_r-type } ({ ls_r-id }/{ ls_r-number })|.
+    ENDIF.
     IF ev_warn IS INITIAL.
-      ev_warn = ls_r-message.
+      ev_warn = lv_r_txt.
     ELSE.
-      ev_warn = |{ ev_warn }; { ls_r-message }|.
+      ev_warn = |{ ev_warn }; { lv_r_txt }|.
     ENDIF.
   ENDLOOP.
   IF lv_rc <> 0 AND ev_warn IS INITIAL.

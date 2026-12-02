@@ -1195,8 +1195,10 @@ FORM process_users.
         PERFORM create_single_user USING ls_user
                                    CHANGING lt_return.
 
+        DATA lv_warnmsg TYPE string.
+        CLEAR lv_warnmsg.
         PERFORM format_return_messages USING lt_return
-                                       CHANGING lv_errmsg lv_has_err.
+                                       CHANGING lv_errmsg lv_warnmsg lv_has_err.
 
         IF lv_has_err = abap_true.
           CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
@@ -1209,9 +1211,13 @@ FORM process_users.
             EXPORTING
               wait = 'X'.
 
-          ls_res-status  = COND #( WHEN lv_email_note IS NOT INITIAL THEN gc_status_warn ELSE gc_status_ok ).
+          ls_res-status  = COND #(
+            WHEN lv_warnmsg IS NOT INITIAL OR lv_email_note IS NOT INITIAL
+            THEN gc_status_warn ELSE gc_status_ok ).
           ls_res-action  = 'CREATED'.
-          IF lv_errmsg IS NOT INITIAL.
+          IF lv_warnmsg IS NOT INITIAL.
+            ls_res-message = 'User created with warning: ' && lv_warnmsg && lv_email_note.
+          ELSEIF lv_errmsg IS NOT INITIAL.
             ls_res-message = 'User created successfully: ' && lv_errmsg && lv_email_note.
           ELSE.
             IF lv_pwd_from_file = abap_true.
@@ -1270,8 +1276,9 @@ FORM process_users.
               parameter1 = lt_cur_params
               return     = lt_cur_ret.
 
+          CLEAR lv_warnmsg.
           PERFORM format_return_messages USING lt_cur_ret
-                                         CHANGING lv_cur_msg lv_cur_err.
+                                         CHANGING lv_cur_msg lv_warnmsg lv_cur_err.
           IF lv_cur_err = abap_true.
             ls_res-status  = gc_status_err.
             ls_res-action  = 'ERROR'.
@@ -1357,8 +1364,9 @@ FORM process_users.
           PERFORM update_single_user USING ls_user
                                      CHANGING lt_return.
 
+          CLEAR lv_warnmsg.
           PERFORM format_return_messages USING lt_return
-                                         CHANGING lv_errmsg lv_has_err.
+                                         CHANGING lv_errmsg lv_warnmsg lv_has_err.
 
           IF lv_has_err = abap_true.
             CALL FUNCTION 'BAPI_TRANSACTION_ROLLBACK'.
@@ -1371,9 +1379,13 @@ FORM process_users.
               EXPORTING
                 wait = 'X'.
 
-            ls_res-status  = COND #( WHEN lv_email_note IS NOT INITIAL THEN gc_status_warn ELSE gc_status_ok ).
+            ls_res-status  = COND #(
+              WHEN lv_warnmsg IS NOT INITIAL OR lv_email_note IS NOT INITIAL
+              THEN gc_status_warn ELSE gc_status_ok ).
             ls_res-action  = 'UPDATED'.
-            IF lv_errmsg IS NOT INITIAL.
+            IF lv_warnmsg IS NOT INITIAL.
+              ls_res-message = 'User updated with warning: ' && lv_warnmsg && lv_email_note.
+            ELSEIF lv_errmsg IS NOT INITIAL.
               ls_res-message = 'User updated successfully: ' && lv_errmsg && lv_email_note.
             ELSE.
               IF p_pwd = abap_true.
@@ -1550,7 +1562,7 @@ FORM update_single_user USING    is_user   TYPE ty_user_csv
           parameter1 = lt_cur_params
           return     = lt_get_ret.
 
-      LOOP AT lt_get_ret INTO DATA(ls_get_ret) WHERE type CA 'EA'.
+      LOOP AT lt_get_ret INTO DATA(ls_get_ret) WHERE type CA 'EAX'.
         et_return = lt_get_ret.
         RETURN.
       ENDLOOP.
@@ -1758,10 +1770,10 @@ FORM load_param_file_to_screen USING iv_file          TYPE localfile
   ENDIF.
 
   LOOP AT lt_lines INTO lv_line.
-    lv_lidx = lv_lidx + 1.
     IF lv_line IS INITIAL.
       CONTINUE.
     ENDIF.
+    lv_lidx = lv_lidx + 1.
 
     IF lv_delim_set = abap_false.
       PERFORM detect_csv_delimiter USING lv_line CHANGING lv_file_delim.
@@ -1785,10 +1797,11 @@ FORM load_param_file_to_screen USING iv_file          TYPE localfile
     DATA(lv_c2_up) = to_upper( condense( lv_c2 ) ).
 
     IF lv_lidx = 1.
-      DATA(lv_hdr_up) = to_upper( lv_line ).
-      IF lv_hdr_up CS 'USERNAME' OR lv_hdr_up CS 'FULL NAME' OR lv_hdr_up CS 'ROLE'
-         OR lv_hdr_up CS 'TCODE' OR lv_hdr_up CS 'ORG_LEVEL' OR lv_hdr_up CS 'OBJECT-FIELD'
-         OR lv_hdr_up CS 'VALUE-LOW'.
+      IF lv_c1_up = 'USERNAME' OR lv_c1_up = 'USER NAME' OR lv_c1_up = 'USER_NAME' OR lv_c1_up = 'BNAME'
+         OR lv_c1_up = 'ROLE' OR lv_c1_up = 'ROLE NAME' OR lv_c1_up = 'MASTER_ROLE' OR lv_c1_up = 'DERIVE_ROLE'
+         OR lv_c1_up = 'COMPOSITE_ROLE' OR lv_c1_up = 'SINGLE_ROLE'
+         OR lv_c2_up = 'FULL NAME' OR lv_c2_up = 'TCODE' OR lv_c2_up = 'ORG_LEVEL' OR lv_c2_up = 'OBJECT-FIELD'
+         OR lv_c2_up = 'VALUE-LOW'.
         DATA(lv_hdr_msg) = 'Invalid CSV header for Parameter CSV. Expected: Parameter ID, Parameter Value, Description.'.
         IF iv_update_dynpro = abap_true.
           MESSAGE lv_hdr_msg TYPE 'S' DISPLAY LIKE 'E'.
@@ -2064,25 +2077,36 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 FORM format_return_messages USING    it_return  TYPE bapiret2_t
                             CHANGING ev_message TYPE string
+                                     ev_warn    TYPE string
                                      ev_error   TYPE abap_bool.
   DATA: ls_ret TYPE bapiret2,
         lv_txt TYPE string.
 
-  CLEAR: ev_message, ev_error.
+  CLEAR: ev_message, ev_warn, ev_error.
 
   LOOP AT it_return INTO ls_ret.
-    IF ls_ret-type = 'E' OR ls_ret-type = 'A'.
+    IF ls_ret-type = 'E' OR ls_ret-type = 'A' OR ls_ret-type = 'X'.
       ev_error = abap_true.
     ENDIF.
 
     lv_txt = ls_ret-message.
     IF lv_txt IS INITIAL AND ls_ret-id IS NOT INITIAL.
-      MESSAGE ID ls_ret-id TYPE ls_ret-type NUMBER ls_ret-number
+      MESSAGE ID ls_ret-id TYPE 'S' NUMBER ls_ret-number
         WITH ls_ret-message_v1 ls_ret-message_v2 ls_ret-message_v3 ls_ret-message_v4
         INTO lv_txt.
     ENDIF.
+    IF lv_txt IS INITIAL AND ( ls_ret-type = 'E' OR ls_ret-type = 'A' OR ls_ret-type = 'X' ).
+      lv_txt = |BAPI { ls_ret-type } ({ ls_ret-id }/{ ls_ret-number })|.
+    ENDIF.
 
     IF lv_txt IS NOT INITIAL.
+      IF ls_ret-type = 'W'.
+        IF ev_warn IS INITIAL.
+          ev_warn = lv_txt.
+        ELSE.
+          ev_warn = ev_warn && ' | ' && lv_txt.
+        ENDIF.
+      ENDIF.
       IF ev_message IS INITIAL.
         ev_message = lv_txt.
       ELSE.
