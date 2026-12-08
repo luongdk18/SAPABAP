@@ -14,7 +14,12 @@ Before planning or executing any repository task, AI agents **MUST** inspect `.a
 | :--- | :--- | :--- |
 | `public-repo-sanitization` | `.agent/skills/00_public-repo-sanitization.md` | Authoring, reviewing, or committing any ABAP code, scripts, configuration examples, or documentation to ensure zero hardcoded customer/company data, real domains, Transport Request numbers, internal IPs, user IDs, or system IDs. |
 | `sap-security-api-guidelines` | `.agent/skills/01_sap-security-api-guidelines.md` | Authoring, updating, or debugging ABAP code that interacts with SAP roles (`PFCG`), authorization objects, organizational levels, user accounts, or role assignments. |
-| `mcp-token-optimization` | `.agent/skills/02_mcp-token-optimization.md` | Configuring `@mcp-abap-adt/*` MCP servers, querying live SAP objects/DDIC via ADT, or deploying ABAP programs/classes to minimize LLM token overhead and tool round-trips. |
+| `mcp-token-optimization` | `.agent/skills/02_mcp-token-optimization.md` | Configuring SAP MCP servers (`sapkb` primary / `@mcp-abap-adt` backup failback), querying live SAP objects/DDIC, or deploying ABAP programs/classes to minimize LLM token overhead and tool round-trips. |
+
+### SAP MCP Server Priority (Primary vs. Backup/Failback)
+- **Primary (Default)**: Use the **`sapkb`** MCP server by default for all interactive SAP operations (ABAP source reads, DDIC inspection, syntax/ATC/unit-test checks, KB/capability lookup, diagnostics, and patching).
+- **Backup / Failback**: Retain **`@mcp-abap-adt`** (`sap-adt-sapabap`) and local CLI deploy scripts (`scripts/deploy.js`, `scripts/deploy_class.js`) as a **backup/failback** when `sapkb` is unavailable, fails, does not cover a specific operation, or is explicitly requested.
+- **Credential Hygiene**: Keep MCP server URLs, Bearer tokens, and SAP credentials strictly in local untracked config (`~/.gemini/config/mcp_config.json`, `.sap.env`, `.agent/plugins/`). Never commit them into the repository.
 
 ---
 

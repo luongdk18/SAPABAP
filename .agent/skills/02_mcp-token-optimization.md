@@ -7,14 +7,28 @@ description: >-
   context overhead and round-trip token costs.
 ---
 
-# ⚡ SAP ABAP ADT MCP Token Optimization Guide
+# ⚡ SAP ABAP MCP Routing & Token Optimization Guide
 
-> **Applies to**: All AI agent sessions interacting with SAP via `@mcp-abap-adt/*`  
-> **Goal**: Minimize per-turn tool schema overhead, response payload size, and tool round-trips without sacrificing accuracy or safety.
+> **Applies to**: All AI agent sessions interacting with SAP via MCP (`sapkb` primary, `@mcp-abap-adt/*` backup/failback)  
+> **Goal**: Default to `sapkb` for SAP operations with seamless failback to `@mcp-abap-adt/*`, while minimizing per-turn tool schema overhead, response payload size, and tool round-trips without sacrificing accuracy or safety.
 
 ---
 
-## 📊 1. Choose the Right MCP Binary (Biggest Token Savings)
+## 🧭 0. SAP MCP Priority: Primary (`sapkb`) & Backup/Failback (`@mcp-abap-adt`)
+
+1. **Primary (Default) — `sapkb`**:
+   - Use the `sapkb` MCP server by default for all SAP inspection, DDIC/table queries, ABAP source reads/patches, syntax/ATC/unit-test checks, KB/capability lookups, and troubleshooting.
+   - Use `sapkb_tools` (English SAP keywords) → `sapkb_tool_help` → direct tool call or `sapkb_run` to discover and invoke tools cleanly without guessing parameter names.
+   - Connect the SAP session via `sapkb_sap_connect` (checking `sapkb_landscape` or local `.sap.env` first when needed).
+2. **Backup / Failback — `@mcp-abap-adt` (`sap-adt-sapabap`)**:
+   - Keep the `@mcp-abap-adt` workspace plugin (`.agent/plugins/sap-adt-sapabap/`, gitignored) and local CLI deploy scripts (`scripts/deploy.js`, `scripts/deploy_class.js`) configured as a **backup / failback**.
+   - Switch to `@mcp-abap-adt` only if `sapkb` is unreachable, returns an error/timeout, lacks a specific operation, or when the user explicitly requests it.
+3. **Zero-Secret Rule**:
+   - Store `sapkb` endpoint URLs and Bearer tokens strictly in local user configuration (`~/.gemini/config/mcp_config.json`), never in tracked repository files.
+
+---
+
+## 📊 1. Choose the Right `@mcp-abap-adt` Backup Binary (Token Savings)
 
 From `@mcp-abap-adt` v19+, the exposed tool set is fixed by the **binary** you install (`--exposition` is deprecated and rejected). Choosing the compact variants cuts per-turn tool schema overhead by **70% to 87%**:
 
