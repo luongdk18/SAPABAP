@@ -1450,16 +1450,17 @@ FORM process_role_generation.
             ENDIF.
           ELSE.
             " Create initial menu via PRGN_STRU_SAVE_NODES (agr_shier/agr_shiert) under continuous lock
+            " Note: OBJECT_ID=1 is SAP's implicit virtual root in AGR_HIER/AGR_SHIER; first real folder must be >= 2 with PARENT_ID=1.
             DATA: lt_init_nodes TYPE STANDARD TABLE OF agr_shier,
                   lt_init_texts TYPE STANDARD TABLE OF agr_shiert,
                   lv_init_id    TYPE menu_num_8,
                   lv_init_sort  TYPE menu_num_8.
             CLEAR: lt_init_nodes, lt_init_texts, lv_init_sort.
-            lv_init_id = 1.
+            lv_init_id = 2.
 
             APPEND VALUE agr_shier(
               object_id  = lv_init_id
-              parent_id  = 0
+              parent_id  = 1
               menu_level = 1
               sort_order = 10
               folder     = 'X'
@@ -1482,7 +1483,7 @@ FORM process_role_generation.
               lv_init_sort = lv_init_sort + 10.
               DATA(ls_init_node) = VALUE agr_shier(
                 object_id  = lv_init_id
-                parent_id  = 1
+                parent_id  = 2
                 menu_level = 2
                 sort_order = lv_init_sort
               ).
@@ -1806,12 +1807,13 @@ FORM process_role_generation.
               DATA: lv_root_sort TYPE menu_num_8.
               CLEAR: lv_target_folder, lv_target_level, lv_has_folder,
                      lv_max_id, lv_max_sort, lv_root_sort.
+              lv_max_id = 1.
 
               LOOP AT lt_curr_nodes ASSIGNING FIELD-SYMBOL(<ls_cn>).
                 IF <ls_cn>-object_id > lv_max_id.
                   lv_max_id = <ls_cn>-object_id.
                 ENDIF.
-                IF <ls_cn>-parent_id = 0 AND <ls_cn>-sort_order > lv_root_sort.
+                IF <ls_cn>-parent_id = 1 AND <ls_cn>-sort_order > lv_root_sort.
                   lv_root_sort = <ls_cn>-sort_order.
                 ENDIF.
               ENDLOOP.
@@ -1845,12 +1847,12 @@ FORM process_role_generation.
                   ENDIF.
                 ENDLOOP.
               ELSE.
-                " Create a real root folder node so folderless roles never reference missing parent_id=1
+                " Create a real root folder under SAP's implicit virtual root (PARENT_ID=1, OBJECT_ID>=2)
                 lv_max_id    = lv_max_id + 1.
                 lv_root_sort = lv_root_sort + 10.
                 APPEND VALUE agr_shier(
                   object_id  = lv_max_id
-                  parent_id  = 0
+                  parent_id  = 1
                   menu_level = 1
                   sort_order = lv_root_sort
                   folder     = 'X'
@@ -3766,9 +3768,11 @@ ENDFORM.
 *&---------------------------------------------------------------------*
 *& Form normalize_single_folder_menu
 *&---------------------------------------------------------------------*
-* Enforces exactly 1 root folder (parent_id=0, menu_level=1) named
+* Enforces exactly 1 root folder (object_id >= 2, parent_id = 1, menu_level = 1) named
 * iv_target_desc, moves all non-folder nodes (TCodes etc.) inside it
-* (menu_level=2), and removes all extra folders.
+* (menu_level = 2), and removes all extra folders.
+* Note: In AGR_HIER/AGR_SHIER, OBJECT_ID=1 is SAP's implicit virtual root;
+* PRGN_STRU_PROCESS_STRUCTURE drops any node unreachable from PARENT_ID=1.
 *&---------------------------------------------------------------------*
 FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
                                   CHANGING ct_nodes       TYPE ty_t_agr_shier
@@ -3794,6 +3798,7 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
     RETURN.
   ENDIF.
 
+  lv_max_id = 1.
   LOOP AT ct_nodes INTO DATA(ls_scan).
     IF ls_scan-object_id > lv_max_id.
       lv_max_id = ls_scan-object_id.
@@ -3802,7 +3807,7 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
 
   " Priority 1: Root folder whose text in sy-langu matches iv_target_desc
   IF iv_target_desc IS NOT INITIAL.
-    LOOP AT ct_nodes INTO DATA(ls_f1) WHERE parent_id = 0 AND folder = 'X'.
+    LOOP AT ct_nodes INTO DATA(ls_f1) WHERE parent_id = 1 AND folder = 'X' AND object_id > 1.
       READ TABLE ct_texts WITH KEY object_id = ls_f1-object_id spras = sy-langu text = iv_target_desc
         TRANSPORTING NO FIELDS.
       IF sy-subrc = 0.
@@ -3815,7 +3820,7 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
   " Priority 2: First root folder (lowest sort_order)
   IF lv_main_id IS INITIAL.
     lv_best_sort = '99999999'.
-    LOOP AT ct_nodes INTO DATA(ls_f2) WHERE parent_id = 0 AND folder = 'X'.
+    LOOP AT ct_nodes INTO DATA(ls_f2) WHERE parent_id = 1 AND folder = 'X' AND object_id > 1.
       IF lv_main_id IS INITIAL OR ls_f2-sort_order < lv_best_sort.
         lv_main_id   = ls_f2-object_id.
         lv_best_sort = ls_f2-sort_order.
@@ -3823,21 +3828,21 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
     ENDLOOP.
   ENDIF.
 
-  " Priority 3: First folder anywhere
+  " Priority 3: First folder anywhere (excluding reserved virtual root id <= 1)
   IF lv_main_id IS INITIAL.
-    READ TABLE ct_nodes INTO DATA(ls_f3) WITH KEY folder = 'X'.
-    IF sy-subrc = 0.
+    LOOP AT ct_nodes INTO DATA(ls_f3) WHERE folder = 'X' AND object_id > 1.
       lv_main_id = ls_f3-object_id.
-    ENDIF.
+      EXIT.
+    ENDLOOP.
   ENDIF.
 
-  " Create root folder if none exists
+  " Create root folder if none exists (must sit under SAP virtual root PARENT_ID=1 with OBJECT_ID>=2)
   IF lv_main_id IS INITIAL.
     lv_max_id  = lv_max_id + 1.
     lv_main_id = lv_max_id.
     APPEND VALUE agr_shier(
       object_id  = lv_main_id
-      parent_id  = 0
+      parent_id  = 1
       menu_level = 1
       sort_order = 10
       folder     = 'X'
@@ -3855,11 +3860,11 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
     lv_created_fld = abap_true.
     ev_changed     = abap_true.
   ELSE.
-    " Ensure main folder is root level 1
+    " Ensure main folder sits directly under SAP virtual root (parent_id = 1, menu_level = 1)
     READ TABLE ct_nodes ASSIGNING FIELD-SYMBOL(<ls_mf>) WITH KEY object_id = lv_main_id.
     IF sy-subrc = 0.
-      IF <ls_mf>-parent_id <> 0 OR <ls_mf>-menu_level <> 1 OR <ls_mf>-sort_order <> 10.
-        <ls_mf>-parent_id  = 0.
+      IF <ls_mf>-parent_id <> 1 OR <ls_mf>-menu_level <> 1 OR <ls_mf>-sort_order <> 10.
+        <ls_mf>-parent_id  = 1.
         <ls_mf>-menu_level = 1.
         <ls_mf>-sort_order = 10.
         ev_changed         = abap_true.
@@ -3910,6 +3915,15 @@ FORM normalize_single_folder_menu USING    iv_target_desc TYPE agr_title
 
   " Move ALL non-folder nodes (TCodes etc.) under the single root folder (menu_level = 2)
   LOOP AT ct_nodes ASSIGNING FIELD-SYMBOL(<ls_nd>) WHERE folder = space.
+    IF <ls_nd>-object_id <= 1.
+      DATA(lv_old_nd_id) = <ls_nd>-object_id.
+      lv_max_id = lv_max_id + 1.
+      <ls_nd>-object_id = lv_max_id.
+      LOOP AT ct_texts ASSIGNING FIELD-SYMBOL(<ls_ndt>) WHERE object_id = lv_old_nd_id.
+        <ls_ndt>-object_id = lv_max_id.
+      ENDLOOP.
+      ev_changed = abap_true.
+    ENDIF.
     IF <ls_nd>-parent_id <> lv_main_id OR <ls_nd>-menu_level <> 2.
       <ls_nd>-parent_id  = lv_main_id.
       <ls_nd>-menu_level = 2.
