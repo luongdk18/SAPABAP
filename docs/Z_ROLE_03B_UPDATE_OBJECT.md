@@ -45,7 +45,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 
 1. **Strict Object Existence & Org Level Protection (Zero Injection)**:
    - Evaluates each row against the role's actual `AGR_1250` and `AGR_1251` data in SAP.
-   - If an object or field from the CSV is not currently part of the role's business scope/transactions, it is **strictly skipped** and never injected into the role.
+   - If an object or field from the CSV is not currently part of the role's business scope/transactions, it is **strictly skipped** and never injected into the role (wildcard-only `'*'` reset rows emitted for blank Excel cells skip silently without degrading status to `WARN`).
    - **Org Level Protection (`USORG`)**: If a field in the CSV is an Organizational Level field (e.g. `BUKRS`, `WERKS`, `EKGRP`, `KOSTL`, `PRCTR`), it is **strictly skipped** in `AGR_1251` so `$VARBL` variable bindings are never overwritten.
 2. **Two-Way Synchronization vs. Append Mode (`rb_sync` / `rb_app`)**:
    - **Synchronize (`rb_sync = 'X'`, Default)**: Replaces existing values of the target `OBJECT-FIELD` with the exact list from the CSV.
@@ -65,8 +65,8 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 5. **PFCG Consistency, SAP Authority Matrix & Audit Readiness**:
    - Assigns uniform field status `MODIFIED = 'G'` (**Maintained**, filling open/blank `'S'`/`'G'` fields), `'M'` (**Changed**, overriding populated `'S'`/`'M'` fields across all target rows so SAP `LSUPRNF22` preserves `AGR_1250-MODIFIED = 'M'`), or `'U'` (**Manual**, preserving `'U'` headers and field flags) and `NEU = 'O'`, updating `AGR_1250` nodes and recording timestamps via `PRGN_SET_ACTGROUP_TIMESTAMP`.
    - Enforces SAP-standard authority checks across both new added and old deleted/replaced values: `S_USER_TCD` (`TCD`) for `S_TCODE-TCD`, `S_USER_STA` (`AUTHPGMID`/`AUTHOBJTYP`/`AUTHOBJNAM`) for `S_START`, `S_USER_VAL` for all other objects, plus pre-flight `S_USER_AGR` (`64`) and `S_USER_PRO` before committing when `p_genprf = 'X'`.
-6. **Dark Profile Compilation & Open Field Fill (`p_star = 'X'`)**:
-   - Automatically compiles the authorization profile in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` so untouched open fields fill with `'*'` for **100% GREEN** profiles (even Master Roles with `'-1'` orgs compile GREEN unless `AGR_1252` contains genuinely blank rows).
+6. **Dark Profile Compilation & Force `*` on All Open Auths (`p_star = 'X'`)**:
+   - Automatically compiles the authorization profile in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` and running a `fill_all_open_auth_fields` safety net if `open_auths` (`rc = 1`) occurs (filling remaining open Manual `'U'` & critical non-org fields with `'*'`, keeping the `S_RFCACL` exemption) for **100% GREEN** profiles (even Master Roles with `'-1'` orgs compile GREEN unless `AGR_1252` contains genuinely blank rows).
    - **UP-TO-DATE Profile Recovery**: When field values already match the CSV (`UP-TO-DATE`), automatically detects non-GREEN profiles with active authorization data (`no_authorization_data <> 'X'`) in both Simulation and Live runs when `p_genprf = 'X'` and compiles them to GREEN.
 7. **Interactive ALV Grid**:
    - Detailed status reporting showing:
@@ -85,7 +85,7 @@ Automates the mass maintenance and update of **Authorization Objects & Fields** 
 | `p_file` | File Path | - | Path to input CSV file (`..._03b_Auth_Objects_converted.csv`) |
 | `p_test` | Checkbox | `'X'` | Simulation mode: parses file and validates against SAP data without modifying database |
 | `p_genprf` | Checkbox | `'X'` | Automatically regenerate authorization profiles upon successful update |
-| `p_star` | Checkbox | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) with `'*'` during dark profile generation so roles finish GREEN |
+| `p_star` | Checkbox | `'X'` | **Fill All Open Auths with `*`**: fills all open non-org fields (including Manual `'U'` & critical fields, excluding `S_RFCACL` `RFC_SYSID`/`RFC_CLIENT`/`RFC_USER`) with `'*'` during dark profile generation so roles finish GREEN |
 | `rb_sync` | Radio | `'X'` | **Two-Way Synchronize (Replace Field Values with CSV)** |
 | `rb_app` | Radio | `' '` | **Append Only (Add New Values, Keep Existing Values)** |
 

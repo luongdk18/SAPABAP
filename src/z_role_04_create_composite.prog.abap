@@ -105,6 +105,22 @@ AT SELECTION-SCREEN ON p_file.
 *----------------------------------------------------------------------*
 START-OF-SELECTION.
   PERFORM check_authority.
+  IF p_test = abap_false.
+    CALL FUNCTION 'PRGN_CHK_CLIENT_CUST_SETTING'
+      EXCEPTIONS
+        no_automatic_recording  = 1
+        automatic_recording     = 2
+        no_changes_allowed      = 3
+        no_transport_allowed    = 4
+        no_solman_rfc_available = 5
+        rfc_error               = 6
+        OTHERS                  = 7.
+    IF sy-subrc = 3.
+      MESSAGE 'Role changes are not allowed in this client (SCC4 customizing setting).' TYPE 'E'.
+    ELSEIF sy-subrc = 5 OR sy-subrc = 6.
+      MESSAGE 'Role changes blocked: SolMan CSOL RFC check failed (check client customizing / RFC).' TYPE 'E'.
+    ENDIF.
+  ENDIF.
   PERFORM upload_and_parse_file.
   PERFORM aggregate_input_data.
   PERFORM process_composite_roles.

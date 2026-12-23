@@ -46,7 +46,8 @@
 
 ## 1. Master Roles (`convert_role_01_master.py`)
 
-- **Input**: Matrix with Roles in columns (Row 1: Description, Row 2: Role Name) and TCodes in rows.
+- **Sheet Selection**: Prefers sheet names containing `leading` or `master`, falling back to Sheet 1.
+- **Input**: Matrix with Roles in columns (Row 1: Description, Row 2: Role Name) and TCodes in rows. Preserves exact description spacing and deduplicates `(Role, TCode)` pairs.
 - **Dynamic Detection**: Automatically scans row 3+ to identify the TCode column (handles column shifts between FICO, PS, MM) and finds role columns.
 - **Empty Roles**: Roles without `X`/`Y` flags are assigned `TCode = 'N/A'`.
 - **Target ABAP**: `Z_ROLE_01_CREATE_MASTER`
@@ -61,8 +62,9 @@
 
 ## 2. Derived Roles Mapping (`convert_role_02_derive.py`)
 
+- **Sheet Selection**: Prefers sheet names containing `derive`, falling back to Sheet 2.
 - **Input**: Tabular list with Master Role, Derived Role, and Derived Role Description.
-- **Header Matching**: Automatically matches columns containing `master`/`leading`/`parent`, `derive`, and `desc`.
+- **Header & Merge Support**: Automatically matches columns containing `master`/`leading`/`parent`, `derive`, and `desc`, resolves merged Master Role cells, carries forward `Master Role` for grouped rows, preserves exact description spacing, and deduplicates pairs.
 - **Target ABAP**: `Z_ROLE_02_CREATE_DERIVE`
 - **Output CSV Columns**:
   ```csv
@@ -72,12 +74,12 @@
 
 ---
 
-## 3. Organizational Levels & Authorization Objects (`convert_role_03_org_obj.py`)
+## 3. Organizational Levels, Authorization Objects & Activities (`convert_role_03_org_obj.py`)
 
-Reads Sheet 2 of the consolidated role workbook (where Derived Roles and mixed Org / Object columns reside) and automatically splits them into **two strictly complementary, non-overlapping flat CSV files**:
+Reads the Derived Roles sheet of the consolidated role workbook (works with **all** role naming prefixes — never restricted to specific prefixes) and splits columns into **three strictly Derived-only, non-overlapping flat CSV files** (keeping Master Roles clean; blank cells emit reset-to-`*` entries):
 
 ### 3a. Organizational Levels (`*_03a_Org_Levels_converted.csv`)
-- **Purpose**: Batch maintenance of SAP Organizational Level variables in table `AGR_1252` via report `Z_ROLE_03A_UPDATE_ORG`.
+- **Purpose**: Batch maintenance of SAP Organizational Level variables in table `AGR_1252` via report `Z_ROLE_03A_UPDATE_ORG` (**Derived Roles only**). If a Derived role has **all** Org columns blank (and the sheet has >=1 Org column), emits sentinel row `<role>,$ALL,*,` so `Z_ROLE_03A_UPDATE_ORG` resets all non-`$RFC_*` org levels to `'*'`.
 - **Classification**: Matches against all 57 SAP `USORG` Org Level definitions in [`excel-templates/Org_Levels.csv`](../excel-templates/Org_Levels.csv) (e.g., Company Code ➔ `$BUKRS`, Plant ➔ `$WERKS`, Controlling Area ➔ `$KOKRS`, Cost Center ➔ `$KOSTL`, Operating Concern ➔ `$ERKRS`, Purchasing Org ➔ `$EKORG`, Funds Center Auth Group ➔ `$FM_AUTHGRC`).
 - **Target ABAP**: `Z_ROLE_03A_UPDATE_ORG`
 - **Output CSV Format** (4 columns: `Role,Org_Level,value-low,value-high`):
@@ -89,8 +91,8 @@ Reads Sheet 2 of the consolidated role workbook (where Derived Roles and mixed O
   ```
 
 ### 3b. Authorization Objects & Fields (`*_03b_Auth_Objects_converted.csv`)
-- **Purpose**: Batch maintenance of non-org authorization objects & fields in table `AGR_1251` (e.g., Order Type, Asset Class, Segment, Business Place, Credit Segment, Costing Variant, Storage Location, Release Group/Code) via report `Z_ROLE_03B_UPDATE_OBJECT`.
-- **Classification**: Resolves non-Org headers against [`excel-templates/Object_Levels.csv`](../excel-templates/Object_Levels.csv) (13,457 SAP standard object-field pairs). Supports multi-object expansion (e.g. Person Responsible in `C_PROJ_VNR` & `C_PRPS_VNR`).
+- **Purpose**: Batch maintenance of non-org authorization objects & fields in table `AGR_1251` (e.g., Order Type, Asset Class, Segment, Business Place, Credit Segment, Costing Variant, Storage Location, Release Group/Code) via report `Z_ROLE_03B_UPDATE_OBJECT` (**Derived Roles only**).
+- **Classification**: Resolves non-Org headers against [`excel-templates/Object_Levels.csv`](../excel-templates/Object_Levels.csv) (13,457 SAP standard object-field pairs) and also accepts valid standalone custom `OBJECT-FIELD` syntax (e.g., `Z_OBJ-FIELD`). Blank cells emit `*` so cleared Excel values reset the field on SAP to `'*'` (roles without that object skip silently). Supports multi-object expansion (e.g. Person Responsible in `C_PROJ_VNR` & `C_PRPS_VNR`). Unclassified columns are prominently summarized as `[WARN]`.
 - **Target ABAP**: `Z_ROLE_03B_UPDATE_OBJECT`
 - **Strict Boundary**: If a field belongs to Org Levels (`USORG`, e.g. `BUKRS`, `WERKS`, `KOSTL`, `PRCTR`, `FM_AUTHGRC`), it is NEVER output here. TCode checks (`S_TCODE-TCD`) are excluded (maintained via Menu).
 - **Value Parsing & Data Integrity**: Single values have empty `value-high`. Ranges (`LOW - HIGH`, `00000000-00000080`) and pairs (`00000000; 00000080`) are placed in `value-low` and `value-high` on a single row, strictly preserving leading zeros.
@@ -102,8 +104,8 @@ Reads Sheet 2 of the consolidated role workbook (where Derived Roles and mixed O
   Z_FI_JOURNAL_POST_1000,C_PROJ_VNR-PS_VERNR,00000000,00000080
   ```
 
-### 3c. Authorization Activity Fields (`Z_ROLE_03C_UPDATE_ACTIVITY`)
-- **Purpose**: Mass maintenance and overwrite of Activity fields (`ACTVT`, `PS_ACTVT`) across authorization objects in roles via report `Z_ROLE_03C_UPDATE_ACTIVITY`.
+### 3c. Authorization Activity Fields (`*_03c_Activity_converted.csv` -> `Z_ROLE_03C_UPDATE_ACTIVITY`)
+- **Purpose**: Mass maintenance and overwrite of Activity fields (`ACTVT`, `PS_ACTVT`) across authorization objects in **Derived Roles only** via report `Z_ROLE_03C_UPDATE_ACTIVITY`. When a Derived role leaves the Activity column blank in Excel, emits `*` so `Z_ROLE_03C_UPDATE_ACTIVITY` resets it to `'*'`.
 - **Target ABAP**: `Z_ROLE_03C_UPDATE_ACTIVITY` ([`docs/Z_ROLE_03C_UPDATE_ACTIVITY.md`](Z_ROLE_03C_UPDATE_ACTIVITY.md))
 - **Output CSV Format** (4 columns: `Role,Field,value-low,value-high`):
   ```csv
@@ -116,6 +118,9 @@ Reads Sheet 2 of the consolidated role workbook (where Derived Roles and mixed O
 ---
 
 ## 4. Composite Roles (`convert_role_04_composite.py`)
+
+- **Sheet Selection & Dynamic Layout**: Prefers sheet names containing `composite`, falling back to Sheet 3; dynamically detects the Single Role column, `Role Description` row, `Role Name` row, and data start row (handles banner/extra rows) and deduplicates pairs.
+- **Cross-Sheet Validation (`convert_role.py`)**: After converting all 4 steps, warns if any Derived row references a missing Master role or any Composite role marks a member role missing from both Master and Derived sheets.
 
 - **Input**: Matrix with Composite Roles in columns (Row 1: Description, Row 2: Composite Role ID) and Member Single Roles in Column 1.
 - **Empty Composite Roles**: Roles with no assigned members produce a row with `Single Role = 'N/A'`.

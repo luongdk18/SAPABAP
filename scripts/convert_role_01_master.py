@@ -85,9 +85,18 @@ def convert_role_01_master(input_path, output_dir=None):
         print(f"[ERROR] Could not read Excel workbook '{input_path}': {e}")
         return False
 
-    # Locate target sheet: For consolidated role files or standard format, Sheet 1 (Index 0) is Master Role
-    target_sheet = wb_in.worksheets[0]
-    print(f"[INFO] Using Sheet 1 (Index 0): '{target_sheet.title}' for Master Role data.")
+    # Locate target sheet: prefer sheet matching 'leading' or 'master', fallback to Sheet 1 (Index 0)
+    target_sheet = None
+    for name in wb_in.sheetnames:
+        low = name.strip().lower()
+        if 'leading' in low or 'master' in low:
+            target_sheet = wb_in[name]
+            break
+    if target_sheet is None:
+        target_sheet = wb_in.worksheets[0]
+        print(f"[INFO] Using Sheet 1 (Index 0): '{target_sheet.title}' for Master Role data.")
+    else:
+        print(f"[INFO] Using sheet: '{target_sheet.title}' for Master Role data.")
 
     ws = target_sheet
 
@@ -157,7 +166,10 @@ def convert_role_01_master(input_path, output_dir=None):
             if name_str.lower() in header_labels:
                 continue
             rdesc = ws.cell(role_desc_row, c).value if role_desc_row else None
-            role_desc = str(rdesc).strip() if rdesc is not None else ''
+            if rdesc is not None:
+                role_desc = str(rdesc).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')
+            else:
+                role_desc = ''
             role_cols.append((c, name_str, role_desc))
 
     actual_tcode_count = sum(
@@ -173,6 +185,7 @@ def convert_role_01_master(input_path, output_dir=None):
     no_flag_role_names = []
 
     # --- 4. Matrix Scanning & Flag Filtering ('Y', 'y', 'X', 'x') ---
+    seen_role_tc = set()
     for col, role_name, role_desc in role_cols:
         found_flag = False
         for row in range(data_start_row, ws.max_row + 1):
@@ -181,11 +194,14 @@ def convert_role_01_master(input_path, output_dir=None):
 
             # Filter criteria: accepts Y, y, X, x
             if val in ('Y', 'X') and tcode:
-                roles_flat.append({
-                    'role_name': role_name,
-                    'role_desc': role_desc,
-                    'tcode': tcode
-                })
+                tc_key = (role_name.upper(), tcode.upper())
+                if tc_key not in seen_role_tc:
+                    seen_role_tc.add(tc_key)
+                    roles_flat.append({
+                        'role_name': role_name,
+                        'role_desc': role_desc,
+                        'tcode': tcode
+                    })
                 found_flag = True
 
         # If no indicator ('Y'/'X') was found for this role column, create 1 fallback row with TCode = 'N/A'

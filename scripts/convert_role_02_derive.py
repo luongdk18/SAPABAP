@@ -75,25 +75,24 @@ def convert_role_02_derive(input_path, output_dir=None):
         print(f"[ERROR] Could not read Excel workbook '{input_path}': {e}")
         return False
 
-    # Locate target sheet:
-    # If consolidated role file (e.g. FICO_Role.xlsx, Template_Role.xlsx), Sheet 2 (Index 1) is Derived Role.
-    # If standalone legacy file (e.g. MM_Role_02_Derived.xlsx), find sheet matching 'derive' or use active/Sheet 1.
+    # Locate target sheet: prefer sheet matching 'derive' first,
+    # then fallback to Sheet 2 (Index 1) for consolidated workbooks or Sheet 1 (Index 0).
     is_consolidated = not any(k in stem.lower() for k in ('_01_', '_02_', '_03_', '_04_', '_master', '_derive', '_org', '_object', '_composite'))
 
-    if is_consolidated and len(wb_in.sheetnames) >= 2:
+    target_sheet = None
+    for name in wb_in.sheetnames:
+        if 'derive' in name.strip().lower():
+            target_sheet = wb_in[name]
+            break
+
+    if target_sheet is not None:
+        print(f"[INFO] Using sheet: '{target_sheet.title}' for Derived Role data.")
+    elif is_consolidated and len(wb_in.sheetnames) >= 2:
         target_sheet = wb_in.worksheets[1]
         print(f"[INFO] Consolidated file: Using Sheet 2 (Index 1): '{target_sheet.title}' for Derived Role data.")
     else:
-        target_sheet = None
-        for name in wb_in.sheetnames:
-            if 'derive' in name.strip().lower():
-                target_sheet = wb_in[name]
-                break
-        if target_sheet is None:
-            target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
-            print(f"[INFO] Using sheet: '{target_sheet.title}'.")
-        else:
-            print(f"[INFO] Processing sheet: '{target_sheet.title}'")
+        target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
+        print(f"[INFO] Using sheet: '{target_sheet.title}'.")
 
     ws = target_sheet
 
@@ -122,33 +121,63 @@ def convert_role_02_derive(input_path, output_dir=None):
 
     print(f"[INFO] Column mappings -> Master: Col {col_master}, Derived: Col {col_derived}, Desc: Col {col_desc}")
 
+    # Build merged-cell lookup so merged Master Role cells resolve cleanly on every row
+    merged_lookup = {}
+    for m_range in ws.merged_cells.ranges:
+        top_val = ws.cell(m_range.min_row, m_range.min_col).value
+        if top_val is not None and str(top_val).strip():
+            for mr in range(m_range.min_row, m_range.max_row + 1):
+                for mc in range(m_range.min_col, m_range.max_col + 1):
+                    merged_lookup[(mr, mc)] = top_val
+
     records = []
+    seen_pairs = set()
     unique_masters = set()
     unique_derived = set()
     skipped_empty = 0
+    current_master = ''
 
-    # --- Scan Rows ---
+    # --- Scan Rows (with merged-cell & carry-forward support for Master Role) ---
     for row in range(header_row + 1, ws.max_row + 1):
         master_val = ws.cell(row, col_master).value
+        if (master_val is None or not str(master_val).strip()) and (row, col_master) in merged_lookup:
+            master_val = merged_lookup[(row, col_master)]
         derived_val = ws.cell(row, col_derived).value
+        if (derived_val is None or not str(derived_val).strip()) and (row, col_derived) in merged_lookup:
+            derived_val = merged_lookup[(row, col_derived)]
         desc_val = ws.cell(row, col_desc).value
 
         master_str = str(master_val).strip() if master_val is not None else ''
         derived_str = str(derived_val).strip() if derived_val is not None else ''
-        desc_str = str(desc_val).strip() if desc_val is not None else ''
+        desc_str = (str(desc_val).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')
+                    if desc_val is not None else '')
+
+        # Skip header repeats if any
+        if master_str.lower() in ('master role', 'master_role', 'leading role', 'leading_role') \
+           and derived_str.lower() in ('derived role', 'derived_role'):
+            continue
 
         # Skip rows where both master and derived are empty
         if not master_str and not derived_str:
             skipped_empty += 1
             continue
 
-        # If derived role exists, record it
+        # Update carry-forward Master Role when explicitly provided
+        if master_str:
+            current_master = master_str
+        elif derived_str and current_master:
+            master_str = current_master
+
+        # If derived role exists, record it (deduplicated)
         if derived_str:
-            records.append({
-                'master_role': master_str,
-                'derived_role': derived_str,
-                'derived_desc': desc_str
-            })
+            pair_key = (master_str.upper(), derived_str.upper())
+            if pair_key not in seen_pairs:
+                seen_pairs.add(pair_key)
+                records.append({
+                    'master_role': master_str,
+                    'derived_role': derived_str,
+                    'derived_desc': desc_str
+                })
             if master_str:
                 unique_masters.add(master_str)
             unique_derived.add(derived_str)

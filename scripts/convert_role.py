@@ -24,6 +24,7 @@ Examples:
 import os
 import sys
 import re
+import csv
 import glob
 import argparse
 
@@ -103,6 +104,58 @@ def expected_output_paths(input_path, output_dir=None):
     ]
 
 
+def validate_cross_sheet_consistency(input_path, output_dir=None):
+    """Warns when Derived roles reference missing Masters or Composite roles reference missing Single/Derived roles."""
+    paths = dict(expected_output_paths(input_path, output_dir))
+    master_csv = paths.get("1. Master Roles  (Z_ROLE_01_CREATE_MASTER)")
+    derived_csv = paths.get("2. Derived Roles (Z_ROLE_02_CREATE_DERIVE)")
+    comp_csv = paths.get("4. Composite     (Z_ROLE_04_CREATE_COMPOSITE)")
+
+    def _read_col_set(csv_path, col_idx):
+        vals = set()
+        if not csv_path or not os.path.exists(csv_path):
+            return vals
+        with open(csv_path, 'r', encoding='utf-8-sig', errors='replace') as f:
+            reader = csv.reader(f)
+            next(reader, None)
+            for row in reader:
+                if len(row) > col_idx:
+                    v = row[col_idx].strip().upper()
+                    if v and v not in ('N/A', 'NA', '-', 'NONE'):
+                        vals.add(v)
+        return vals
+
+    master_roles = _read_col_set(master_csv, 0)
+    derived_masters = _read_col_set(derived_csv, 0)
+    derived_roles = _read_col_set(derived_csv, 1)
+    comp_members = _read_col_set(comp_csv, 2)
+
+    warnings = []
+    missing_masters = sorted(m for m in derived_masters if master_roles and m not in master_roles)
+    if missing_masters:
+        warnings.append(
+            f"[WARN] Cross-sheet: Derived sheet references {len(missing_masters)} Master role(s) not in Master/Leading sheet: {', '.join(missing_masters)}"
+        )
+
+    valid_single_pool = master_roles | derived_roles
+    missing_members = sorted(r for r in comp_members if valid_single_pool and r not in valid_single_pool)
+    if missing_members:
+        warnings.append(
+            f"[WARN] Cross-sheet: Composite sheet marks {len(missing_members)} role(s) not found in Master/Derived sheets (deleted from Sheet 2?): {', '.join(missing_members)}"
+        )
+
+    if warnings:
+        print("\n" + "-" * 70)
+        print("CROSS-SHEET CONSISTENCY CHECK")
+        print("-" * 70)
+        for w in warnings:
+            print(w)
+        print("-" * 70)
+    else:
+        print("[OK] Cross-sheet consistency check passed (no orphaned Master/Composite references).")
+    return warnings
+
+
 def convert_role_workbook(input_path, output_dir=None):
     """Runs all 4 role conversion scripts sequentially on a single workbook."""
     if not os.path.splitext(input_path)[1]:
@@ -136,6 +189,7 @@ def convert_role_workbook(input_path, output_dir=None):
     print(f"Source Excel : {input_path}")
     for label, csv_path in expected_output_paths(input_path, output_dir):
         print(f"  {label}: {csv_path}")
+    validate_cross_sheet_consistency(input_path, output_dir)
     print("=" * 70 + "\n")
     return True
 

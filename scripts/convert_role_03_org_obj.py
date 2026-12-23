@@ -364,13 +364,17 @@ def classify_column(header_text, org_ref_map, obj_pairs, obj_fields_map, field_p
             if org_vars:
                 return ('ORG', org_vars)
 
-    # 2.3 Standalone OBJECT-FIELD in header
+    # 2.3 Standalone OBJECT-FIELD in header (also accepts custom/unlisted OBJECT-FIELD syntax)
     if m_pair_std:
+        obj_part = m_pair_std.group(1).upper()
         fld_part = m_pair_std.group(2).upper()
         if fld_part in org_field_to_varbl:
             return ('ORG', [org_field_to_varbl[fld_part]])
-        pair = f"{m_pair_std.group(1).upper()}-{m_pair_std.group(2).upper()}"
+        pair = f"{obj_part}-{fld_part}"
         if pair in obj_pairs:
+            return ('OBJECT', [pair])
+        if obj_part != 'S_TCODE' and re.match(r'^[A-Z0-9_/]{2,10}-[A-Z0-9_/]{2,10}$', pair) \
+           and (pair.strip() == clean.upper() or re.search(rf'(?:^|\s){re.escape(pair)}(?:\s|$)', clean.upper())):
             return ('OBJECT', [pair])
 
     # 2.4 Object_Levels.csv field description dictionary (with simple plural normalization)
@@ -559,28 +563,51 @@ def convert_role_03_org_obj(input_path, output_dir=None):
         return False
 
     # Sheet Selection:
-    # Rule: For consolidated role files (e.g. FICO_Role.xlsx), Sheet 2 (Index 1) is Derived + Org + Object.
-    # Otherwise, prefer sheet containing 'derive', 'org', 'object', or active/Sheet 1.
+    # Prefer sheet containing 'derive' first (for consolidated workbooks),
+    # then 'org'/'object' (for standalone files), then Sheet 2 (Index 1) or Sheet 1.
     is_consolidated = not any(k in stem.lower() for k in ('_01_', '_02_', '_03_', '_04_', '_master', '_derive', '_org', '_object', '_composite'))
 
     target_sheet = None
-    if is_consolidated and len(wb_in.sheetnames) >= 2:
+    for name in wb_in.sheetnames:
+        if 'derive' in name.strip().lower():
+            target_sheet = wb_in[name]
+            break
+    if target_sheet is None:
+        for name in wb_in.sheetnames:
+            low = name.strip().lower()
+            if any(k in low for k in ('org', 'object')):
+                target_sheet = wb_in[name]
+                break
+    if target_sheet is not None:
+        print(f"[INFO] Using sheet: '{target_sheet.title}' for Derived Role & Org/Object data.")
+    elif is_consolidated and len(wb_in.sheetnames) >= 2:
         target_sheet = wb_in.worksheets[1]
         print(f"[INFO] Consolidated file: Using Sheet 2 (Index 1): '{target_sheet.title}' for Derived Role & Org/Object data.")
     else:
-        for name in wb_in.sheetnames:
-            low = name.strip().lower()
-            if any(k in low for k in ('org', 'object', 'derive')):
-                target_sheet = wb_in[name]
-                break
-        if target_sheet is None:
-            target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
+        target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
         print(f"[INFO] Processing sheet: '{target_sheet.title}'")
 
     ws = target_sheet
 
-    # Detect Columns:
-    # Sheet 2 Layout:
+    def _looks_like_role_id(val):
+        s = str(val or '').strip()
+        if not s or len(s) > 30 or ' ' in s:
+            return False
+        if s.lower() in ('none', 'n/a', '-', 'master', 'leading', 'role', 'derived'):
+            return False
+        return bool(re.match(r'^[A-Za-z0-9_:/-]+$', s))
+
+    # Build merged-cell lookup for Master/Derived columns
+    merged_lookup = {}
+    for m_range in ws.merged_cells.ranges:
+        top_val = ws.cell(m_range.min_row, m_range.min_col).value
+        if top_val is not None and str(top_val).strip():
+            for mr in range(m_range.min_row, m_range.max_row + 1):
+                for mc in range(m_range.min_col, m_range.max_col + 1):
+                    merged_lookup[(mr, mc)] = top_val
+
+    # Detect Columns dynamically (supports ALL role prefixes: LR*, DR*, CR*, FR*, Z_*, etc.):
+    # Consolidated Sheet 2 Layout:
     # Col 1 = Master Role
     # Col 2 = Derived Role
     # Col 3 = Derived Role Description
@@ -593,20 +620,42 @@ def convert_role_03_org_obj(input_path, output_dir=None):
     act_fields = []
     data_start_col = 4
 
-    sample_col1 = [str(ws.cell(r, 1).value or '').strip() for r in range(2, min(ws.max_row + 1, 10))]
-    sample_col2 = [str(ws.cell(r, 2).value or '').strip() for r in range(2, min(ws.max_row + 1, 10))]
+    h1 = str(ws.cell(header_row, 1).value or '').strip().lower()
+    h2 = str(ws.cell(header_row, 2).value or '').strip().lower()
+    h3 = str(ws.cell(header_row, 3).value or '').strip().lower()
+    h4_raw = str(ws.cell(header_row, 4).value or '').strip()
 
-    if any(s.startswith(('DR', 'Z_')) for s in sample_col2):
+    # Check if Col 2 itself classifies as Activity/Org/Object (standalone 1-column role file)
+    h2_is_actvt = bool(re.search(r'\b(ACTVT|PS_ACTVT)\b', h2, re.IGNORECASE))
+    h2_class = classify_column(
+        ws.cell(header_row, 2).value, org_ref_map, obj_pairs, obj_fields_map, field_pairs_map, obj_desc_dict,
+        org_field_to_varbl=org_field_to_varbl, org_varbl_set=org_varbl_set
+    ) if h2 and not any(k in h2 for k in ('derive', 'role')) else None
+
+    if any(k in h1 for k in ('master', 'leading', 'parent')) or 'derive' in h2 or 'desc' in h3:
         col_master = 1
         col_derived = 2
-    elif any(s.startswith(('DR', 'Z_')) for s in sample_col1):
+    elif h2_is_actvt or (h2_class is not None):
         col_master = None
         col_derived = 1
         data_start_col = 2
     else:
-        h1 = str(ws.cell(1, 1).value or '').lower()
-        h2 = str(ws.cell(1, 2).value or '').lower()
-        if 'derive' in h2 or 'role' in h2:
+        # Check sample rows (handles blank Col 1-3 header cells as in Template_Role.xlsx)
+        sample_pairs = 0
+        sample_col3_desc = 0
+        for r in range(2, min(ws.max_row + 1, 15)):
+            c1v = ws.cell(r, 1).value
+            if (c1v is None or not str(c1v).strip()) and (r, 1) in merged_lookup:
+                c1v = merged_lookup[(r, 1)]
+            c2v = ws.cell(r, 2).value
+            c3v = ws.cell(r, 3).value
+            if _looks_like_role_id(c2v):
+                if _looks_like_role_id(c1v) or (c3v is not None and ' ' in str(c3v).strip()):
+                    sample_pairs += 1
+            if c3v is not None and ' ' in str(c3v).strip():
+                sample_col3_desc += 1
+
+        if sample_pairs > 0 or sample_col3_desc > 0 or is_consolidated or ws.max_column >= 4:
             col_master = 1
             col_derived = 2
         else:
@@ -616,10 +665,9 @@ def convert_role_03_org_obj(input_path, output_dir=None):
 
     if col_derived == 2:
         # Check if Col 4 is Activity field (e.g. ACTVT, PS_ACTVT, or comma-separated)
-        h4 = str(ws.cell(header_row, 4).value or '').strip()
-        if re.search(r'\b(ACTVT|PS_ACTVT)\b', h4, re.IGNORECASE):
+        if re.search(r'\b(ACTVT|PS_ACTVT)\b', h4_raw, re.IGNORECASE):
             col_actvt = 4
-            clean_h4 = h4.replace('\n', ' ').strip()
+            clean_h4 = h4_raw.replace('\n', ' ').strip()
             for tok in re.split(r'[,;]+', clean_h4):
                 tok_clean = tok.strip().upper()
                 m_act = re.search(r'(PS_ACTVT|ACTVT)', tok_clean)
@@ -631,11 +679,21 @@ def convert_role_03_org_obj(input_path, output_dir=None):
             print(f"[INFO] Col 4 is Activity column with field(s): {', '.join(act_fields)}")
         else:
             data_start_col = 4
+    elif col_derived == 1 and h2_is_actvt:
+        col_actvt = 2
+        clean_h2 = str(ws.cell(header_row, 2).value or '').replace('\n', ' ').strip()
+        for tok in re.split(r'[,;]+', clean_h2):
+            m_act = re.search(r'(PS_ACTVT|ACTVT)', tok.strip().upper())
+            if m_act and m_act.group(1) not in act_fields:
+                act_fields.append(m_act.group(1))
+        data_start_col = 3
+        print(f"[INFO] Col 2 is Activity column with field(s): {', '.join(act_fields)}")
 
     print(f"[INFO] Master col: {col_master}, Derived col: {col_derived}, Activity col: {col_actvt} ({act_fields}), Org/Obj data start: Col {data_start_col}")
 
     # Classify Columns
     classified_cols = []
+    unclassified_cols = []
     org_col_count = 0
     obj_col_count = 0
 
@@ -662,8 +720,13 @@ def convert_role_03_org_obj(input_path, output_dir=None):
                 org_col_count += len(idents)
             elif kind == 'OBJECT':
                 obj_col_count += len(idents)
+                for p_id in idents:
+                    if p_id not in obj_pairs:
+                        print(f"[INFO] Col {c:2d}: Custom/unlisted OBJECT-FIELD accepted -> {p_id}")
         else:
-            print(f"[WARN] Col {c:2d} '{h_text}' could not be classified as Org Level or Authorization Object. Skipped.")
+            clean_skip = h_text.replace('\n', ' ')
+            unclassified_cols.append(f"Col {c} ('{clean_skip}')")
+            print(f"[WARN] Col {c:2d} '{clean_skip}' could not be classified as Org Level or Authorization Object. Skipped.")
 
     print(f"[INFO] Classification summary: {org_col_count} Org Level mappings, {obj_col_count} Auth Object/Field mappings.")
     for c, kind, idents, h_text in classified_cols:
@@ -671,52 +734,50 @@ def convert_role_03_org_obj(input_path, output_dir=None):
         ident_str = ', '.join(idents)
         print(f"  - Col {c:2d}: [{kind:6s}] {clean_name:35s} -> {ident_str}")
 
-    # Process Data Rows
+    # Process Data Rows (Derived Roles ONLY for 03a/03b/03c; blank cells reset to '*')
     org_rows = []
     org_seen = set()
+    derived_org_has_value = {}
 
     obj_rows = []
     obj_seen = set()
+    obj_concrete_keys = set()  # (derived_role, obj_field) with >=1 non-blank value
+    obj_blank_keys = []        # preserve order for blank -> '*' fallback
 
     act_rows = []
     act_seen = set()
+    derived_act_has_value = {}
 
+    derived_order = []
+    derived_seen_set = set()
     current_master = None
-    current_derived = None
 
     for r in range(header_row + 1, ws.max_row + 1):
-        # Master Role (Col 1)
+        # Master Role (Col 1) - track only for merged-cell context, NEVER emit into 03b/03c!
         if col_master is not None:
             m_val = ws.cell(r, col_master).value
+            if (m_val is None or not str(m_val).strip()) and (r, col_master) in merged_lookup:
+                m_val = merged_lookup[(r, col_master)]
             if m_val is not None and str(m_val).strip() and str(m_val).strip().lower() not in ('none', 'master', 'leading', 'leading role', 'master role'):
                 current_master = str(m_val).strip()
 
-        # Derived Role (Col 2)
-        if col_derived is not None:
-            d_val = ws.cell(r, col_derived).value
-            if d_val is not None and str(d_val).strip() and str(d_val).strip().lower() not in ('none', 'role', 'derived role', 'role name'):
-                current_derived = str(d_val).strip()
-
-        if not current_derived and not current_master:
+        # Derived Role (Col 2, or Col 1 in standalone mode) — NEVER carry-forward across unmerged blank rows!
+        d_val = ws.cell(r, col_derived).value
+        if (d_val is None or not str(d_val).strip()) and (r, col_derived) in merged_lookup:
+            d_val = merged_lookup[(r, col_derived)]
+        d_str = str(d_val).strip() if d_val is not None else ''
+        if not d_str or d_str.lower() in ('none', 'role', 'derived role', 'role name', 'n/a', '-'):
             continue
 
-        # Check if row has any non-empty data in Activity or classified columns
-        has_act_data = False
-        if col_actvt:
-            v_act = ws.cell(r, col_actvt).value
-            if v_act is not None and str(v_act).strip() not in ('', 'None', 'n/a', '-'):
-                has_act_data = True
-
-        has_class_data = any(
-            ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip() not in ('', 'None', 'n/a', '-')
-            for c, _, _, _ in classified_cols
-        )
-
-        if not (has_act_data or has_class_data):
-            continue
+        current_derived = d_str
+        if current_derived not in derived_seen_set:
+            derived_seen_set.add(current_derived)
+            derived_order.append(current_derived)
+            derived_org_has_value[current_derived] = False
+            derived_act_has_value[current_derived] = False
 
         # -------------------------------------------------------------
-        # 1. Process Col 4: Activity Field (e.g. ACTVT, PS_ACTVT)
+        # 1. Process Activity Field (e.g. ACTVT, PS_ACTVT) — Derived ONLY
         # -------------------------------------------------------------
         if col_actvt and act_fields:
             val_act_cell = ws.cell(r, col_actvt).value
@@ -729,46 +790,34 @@ def convert_role_03_org_obj(input_path, output_dir=None):
                 if raw_act_val and raw_act_val.lower() not in ('none', 'n/a', '-'):
                     for fld in act_fields:
                         act_pairs = parse_low_high_values(raw_act_val, field_name=fld)
+                        if act_pairs:
+                            derived_act_has_value[current_derived] = True
                         for v_low, v_high in act_pairs:
-                            # Add for Derived Role
-                            if current_derived:
-                                tup_der = (current_derived, fld, v_low, v_high)
-                                if tup_der not in act_seen:
-                                    act_seen.add(tup_der)
-                                    act_rows.append([current_derived, fld, v_low, v_high])
-                            # Add for Master Role
-                            if current_master:
-                                tup_mst = (current_master, fld, v_low, v_high)
-                                if tup_mst not in act_seen:
-                                    act_seen.add(tup_mst)
-                                    act_rows.append([current_master, fld, v_low, v_high])
+                            tup_der = (current_derived, fld, v_low, v_high)
+                            if tup_der not in act_seen:
+                                act_seen.add(tup_der)
+                                act_rows.append([current_derived, fld, v_low, v_high])
 
         # -------------------------------------------------------------
-        # 2. Process Classified Columns (Org Levels & Auth Objects)
+        # 2. Process Classified Columns (Org Levels & Auth Objects) — Derived ONLY
         # -------------------------------------------------------------
         for c, kind, idents, h_text in classified_cols:
             val_cell = ws.cell(r, c).value
-            if val_cell is None:
-                continue
+            raw_val = ''
+            if val_cell is not None:
+                if isinstance(val_cell, float) and val_cell.is_integer():
+                    raw_val = str(int(val_cell))
+                else:
+                    raw_val = str(val_cell).strip()
 
-            if isinstance(val_cell, float) and val_cell.is_integer():
-                raw_val = str(int(val_cell))
-            else:
-                raw_val = str(val_cell).strip()
-
-            if not raw_val or raw_val.lower() in ('none', 'n/a', '-'):
-                continue
-
-            # Multi-value & Range Parsing:
-            # Passes combined field context (header text + SAP idents) for domain conversion padding (ALPHA, NUMC)
-            full_context = f"{h_text} {' '.join(idents)}"
-            pairs = parse_low_high_values(raw_val, field_name=full_context)
-            if not pairs:
-                continue
+            is_blank = (not raw_val or raw_val.lower() in ('none', 'n/a', '-'))
 
             if kind == 'ORG':
-                # Organizational Levels: ONLY assigned to Derived Role (STRICT: NEVER to Master Role)
-                if current_derived:
+                if not is_blank:
+                    full_context = f"{h_text} {' '.join(idents)}"
+                    pairs = parse_low_high_values(raw_val, field_name=full_context)
+                    if pairs:
+                        derived_org_has_value[current_derived] = True
                     for varbl in idents:
                         for v_low, v_high in pairs:
                             tup_org = (current_derived, varbl, v_low, v_high)
@@ -777,19 +826,55 @@ def convert_role_03_org_obj(input_path, output_dir=None):
                                 org_rows.append([current_derived, varbl, v_low, v_high])
 
             elif kind == 'OBJECT':
-                # Authorization Objects: Assigned to Derived Role AND Master Role (User requirement: Col 1 included)
-                for obj_field in idents:
-                    for v_low, v_high in pairs:
-                        if current_derived:
-                            tup_der = (current_derived, obj_field, v_low, v_high)
-                            if tup_der not in obj_seen:
-                                obj_seen.add(tup_der)
-                                obj_rows.append([current_derived, obj_field, v_low, v_high])
-                        if current_master:
-                            tup_mst = (current_master, obj_field, v_low, v_high)
-                            if tup_mst not in obj_seen:
-                                obj_seen.add(tup_mst)
-                                obj_rows.append([current_master, obj_field, v_low, v_high])
+                if is_blank:
+                    for obj_field in idents:
+                        key_of = (current_derived, obj_field)
+                        if key_of not in obj_blank_keys:
+                            obj_blank_keys.append(key_of)
+                else:
+                    full_context = f"{h_text} {' '.join(idents)}"
+                    pairs = parse_low_high_values(raw_val, field_name=full_context)
+                    if not pairs:
+                        for obj_field in idents:
+                            key_of = (current_derived, obj_field)
+                            if key_of not in obj_blank_keys:
+                                obj_blank_keys.append(key_of)
+                    else:
+                        for obj_field in idents:
+                            obj_concrete_keys.add((current_derived, obj_field))
+                            for v_low, v_high in pairs:
+                                tup_der = (current_derived, obj_field, v_low, v_high)
+                                if tup_der not in obj_seen:
+                                    obj_seen.add(tup_der)
+                                    obj_rows.append([current_derived, obj_field, v_low, v_high])
+
+    # Apply Decision 1(A) blank-cell resets to '*':
+    # 1) Org Levels: if a Derived role has ALL Org columns blank (and >=1 Org column exists), emit $ALL='*'
+    if org_col_count > 0:
+        for d_role in derived_order:
+            if not derived_org_has_value.get(d_role, False):
+                org_rows.append([d_role, '$ALL', '*', ''])
+
+    # 2) Object Levels: emit '*' for any (derived_role, obj_field) that had NO concrete value across all rows
+    for d_role, obj_field in obj_blank_keys:
+        if (d_role, obj_field) not in obj_concrete_keys:
+            tup_rst = (d_role, obj_field, '*', '')
+            if tup_rst not in obj_seen:
+                obj_seen.add(tup_rst)
+                obj_rows.append([d_role, obj_field, '*', ''])
+
+    # 3) Activity Fields: if Activity column exists and Derived role has NO Activity value, emit '*'
+    if col_actvt and act_fields:
+        for d_role in derived_order:
+            if not derived_act_has_value.get(d_role, False):
+                for fld in act_fields:
+                    tup_act_rst = (d_role, fld, '*', '')
+                    if tup_act_rst not in act_seen:
+                        act_seen.add(tup_act_rst)
+                        act_rows.append([d_role, fld, '*', ''])
+
+    if unclassified_cols:
+        print(f"[WARN] {len(unclassified_cols)} unclassified column(s) were SKIPPED: {', '.join(unclassified_cols)}")
 
     # 1. Write Org CSV (AGR_1252)
     org_roles = {row[0] for row in org_rows}

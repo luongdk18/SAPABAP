@@ -55,8 +55,8 @@ Automates the mass maintenance and update of **Activity fields** (`ACTVT`, `PS_A
 3. **100% SAP Standard API Compliance**:
    - Zero direct database modifications.
    - Saves updates via `PRGN_1251_SAVE_FIELD_VALUES`, `PRGN_1250_SAVE_AUTH_DATA`, and commits via `PRGN_UPDATE_DATABASE`.
-4. **Dark Profile Compilation & Open Field Fill (`p_star = 'X'`)**:
-   - Automatically compiles authorization profiles in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` so untouched open fields fill with `'*'` for **100% GREEN** profiles (including Master Roles with `'-1'` orgs unless `AGR_1252` contains genuinely blank rows).
+4. **Dark Profile Compilation & Force `*` on All Open Auths (`p_star = 'X'`)**:
+   - Automatically compiles authorization profiles in background mode (`SUPRN_DARK_MANIPULATE_PROFILE`), passing `fill_fields_with_star = p_star` and running a `fill_all_open_auth_fields` safety net if `open_auths` (`rc = 1`) occurs (filling remaining open Manual `'U'` & critical non-org fields with `'*'`, keeping the `S_RFCACL` exemption) for **100% GREEN** profiles (including Master Roles with `'-1'` orgs unless `AGR_1252` contains genuinely blank rows).
    - **UP-TO-DATE Profile Recovery**: When activity values already match the CSV (`UP-TO-DATE`), automatically detects non-GREEN profiles with active authorization data (`no_authorization_data <> 'X'`) in both Simulation and Live runs when `p_genprf = 'X'` and compiles them to GREEN.
 5. **Interactive ALV Grid**:
    - Displays detailed status reporting:
@@ -76,7 +76,7 @@ Automates the mass maintenance and update of **Activity fields** (`ACTVT`, `PS_A
 | `p_file` | File Path | - | Path to input CSV file (`..._03c_Activity_converted.csv`) |
 | `p_test` | Checkbox | `'X'` | Simulation mode: parses file and validates against SAP data without modifying database |
 | `p_genprf` | Checkbox | `'X'` | Automatically regenerate authorization profiles upon successful update |
-| `p_star` | Checkbox | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) with `'*'` during dark profile generation so roles finish GREEN |
+| `p_star` | Checkbox | `'X'` | **Fill All Open Auths with `*`**: fills all open non-org fields (including Manual `'U'` & critical fields, excluding `S_RFCACL` `RFC_SYSID`/`RFC_CLIENT`/`RFC_USER`) with `'*'` during dark profile generation so roles finish GREEN |
 | `rb_sync` | Radio | `'X'` | **Two-Way Synchronize (Replace Activity Values with CSV)** |
 | `rb_app` | Radio | `' '` | **Append Only (Add New Activities, Keep Existing Activities)** |
 

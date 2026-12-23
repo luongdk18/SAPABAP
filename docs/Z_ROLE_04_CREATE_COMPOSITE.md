@@ -77,9 +77,10 @@ Automates the mass creation and updating of **Composite Roles** (Collective Role
 
 ## 🔧 SAP Function Modules Used
 
+- `PRGN_CHK_CLIENT_CUST_SETTING`: Enforces SCC4 client changeability upfront before live updates.
 - `PRGN_RFC_CREATE_AGR_MULTIPLE`: Creates collective role shell definition.
 - `PRGN_RFC_CHANGE_TEXTS`: Standard FM to maintain role description and strip comment lines.
-- `PRGN_RFC_ADD_ACTGROUPS`: Bundles member single roles into composite role.
+- `PRGN_RFC_ADD_AGRS_TO_COLL_AGR` & `PRGN_RFC_DEL_AGRS_IN_COLL_AGR`: Two-way assignment/removal of member single roles with user comparison (`profile_comparison = 'X'`).
 - `PRGN_SET_ACTGROUP_TIMESTAMP`: Updates role modification timestamp.
 
 ---

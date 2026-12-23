@@ -73,57 +73,113 @@ def convert_role_04_composite(input_path, output_dir=None):
         wb_in = openpyxl.load_workbook(input_path, data_only=True)
     except Exception as e:
         print(f"[ERROR] Could not read Excel workbook '{input_path}': {e}")
-        sys.exit(1)
+        return False
 
-    # Locate target sheet:
-    # If consolidated role file (e.g. FICO_Role.xlsx, Template_Role.xlsx), Sheet 3 (Index 2) is Composite Role.
-    # If standalone legacy file (e.g. MM_Role_04_Composite.xlsx), find sheet matching 'composite' or use active/Sheet 1.
+    # Locate target sheet: prefer sheet matching 'composite' first,
+    # then fallback to Sheet 3 (Index 2) for consolidated workbooks or Sheet 1 (Index 0).
     is_consolidated = not any(k in stem.lower() for k in ('_01_', '_02_', '_03_', '_04_', '_master', '_derive', '_org', '_object', '_composite'))
 
-    if is_consolidated and len(wb_in.sheetnames) >= 3:
+    target_sheet = None
+    for name in wb_in.sheetnames:
+        if 'composite' in name.strip().lower():
+            target_sheet = wb_in[name]
+            break
+
+    if target_sheet is not None:
+        print(f"[INFO] Using sheet: '{target_sheet.title}' for Composite Role data.")
+    elif is_consolidated and len(wb_in.sheetnames) >= 3:
         target_sheet = wb_in.worksheets[2]
         print(f"[INFO] Consolidated file: Using Sheet 3 (Index 2): '{target_sheet.title}' for Composite Role data.")
     else:
-        target_sheet = None
-        for name in wb_in.sheetnames:
-            if 'composite' in name.strip().lower():
-                target_sheet = wb_in[name]
-                break
-        if target_sheet is None:
-            target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
-            print(f"[INFO] Using sheet: '{target_sheet.title}'.")
-        else:
-            print(f"[INFO] Processing sheet: '{target_sheet.title}'")
+        target_sheet = wb_in.worksheets[0] if wb_in.worksheets else wb_in.active
+        print(f"[INFO] Using sheet: '{target_sheet.title}'.")
 
     ws = target_sheet
 
+    def _is_comp_ind(v):
+        if v is None:
+            return True
+        return str(v).strip().upper() in ('Y', 'X', '0', '1', 'YES', 'NO', '', 'N/A', '-')
+
+    # --- Dynamically Detect Single Role Column & Header Rows (handles banner/extra rows) ---
+    header_labels = {
+        'single role', 'derived role', 'single role / composite', 'role', 'role name',
+        'composite role', 'composite role name', 'description', 'role description',
+    }
+    best_sgl_col = 1
+    max_sgl_count = 0
+    for c in range(1, ws.max_column + 1):
+        c_cnt = sum(
+            1 for r in range(3, ws.max_row + 1)
+            if ws.cell(r, c).value is not None and not _is_comp_ind(ws.cell(r, c).value)
+        )
+        if c_cnt > max_sgl_count:
+            max_sgl_count = c_cnt
+            best_sgl_col = c
+
+    data_start_row = 3
+    for r in range(2, min(ws.max_row + 1, 15)):
+        s_val = ws.cell(r, best_sgl_col).value
+        s_str = str(s_val or '').strip()
+        if not s_str or s_str.lower() in header_labels:
+            continue
+        all_other_ind = all(
+            _is_comp_ind(ws.cell(r, c).value)
+            for c in range(1, ws.max_column + 1)
+            if c != best_sgl_col
+        )
+        if all_other_ind:
+            data_start_row = r
+            break
+
+    non_empty_hdr_rows = []
+    for r in range(data_start_row - 1, 0, -1):
+        has_hdr = any(
+            ws.cell(r, c).value is not None and str(ws.cell(r, c).value).strip()
+            for c in range(1, ws.max_column + 1)
+            if c != best_sgl_col
+        )
+        if has_hdr:
+            non_empty_hdr_rows.append(r)
+
+    role_name_row = non_empty_hdr_rows[0] if len(non_empty_hdr_rows) >= 1 else 2
+    role_desc_row = non_empty_hdr_rows[1] if len(non_empty_hdr_rows) >= 2 else (role_name_row - 1 if role_name_row > 1 else None)
+
+    print(f"[INFO] Layout detected: Desc=Row {role_desc_row}, RoleName=Row {role_name_row}, Data=Row {data_start_row}+, SingleRole=Col {best_sgl_col}.")
+
     roles_flat = []
+    seen_comp_sgl = set()
     roles_with_derived = 0
     roles_without_derived = 0
     no_flag_role_names = []
 
     # --- Matrix Scanning & Flag Filtering ('Y', 'y', 'X', 'x') ---
-    # Iterate over columns (each column starting from col 2 is a Composite Role)
-    for col in range(2, ws.max_column + 1):
-        cell_desc_val = ws.cell(1, col).value
-        role_desc = str(cell_desc_val) if cell_desc_val is not None else ''
-        role_name = str(ws.cell(2, col).value or '').strip()
+    for col in range(1, ws.max_column + 1):
+        if col == best_sgl_col:
+            continue
+        cell_desc_val = ws.cell(role_desc_row, col).value if role_desc_row else None
+        role_desc = (str(cell_desc_val).replace('\r\n', ' ').replace('\n', ' ').replace('\r', ' ')
+                     if cell_desc_val is not None else '')
+        role_name = str(ws.cell(role_name_row, col).value or '').strip()
 
-        if not role_name:
+        if not role_name or role_name.lower() in header_labels:
             continue
 
         found_flag = False
-        for row in range(3, ws.max_row + 1):
-            derived_role = str(ws.cell(row, 1).value or '').strip()
+        for row in range(data_start_row, ws.max_row + 1):
+            derived_role = str(ws.cell(row, best_sgl_col).value or '').strip()
             val = str(ws.cell(row, col).value or '').strip().upper()
 
             # Filter criteria: accepts Y, y, X, x
             if val in ('Y', 'X') and derived_role:
-                roles_flat.append({
-                    'role_name': role_name,
-                    'role_desc': role_desc,
-                    'derived_role': derived_role
-                })
+                cs_key = (role_name.upper(), derived_role.upper())
+                if cs_key not in seen_comp_sgl:
+                    seen_comp_sgl.add(cs_key)
+                    roles_flat.append({
+                        'role_name': role_name,
+                        'role_desc': role_desc,
+                        'derived_role': derived_role
+                    })
                 found_flag = True
 
         # If no indicator ('Y'/'X') was found for this role column, create 1 fallback row with Derived Role = 'N/A'
@@ -147,7 +203,7 @@ def convert_role_04_composite(input_path, output_dir=None):
                 writer.writerow([item['role_name'], item['role_desc'], item['derived_role']])
     except PermissionError:
         print(f"[ERROR] Permission denied when writing to '{out_csv_path}'. Please close the file in Excel and try again.")
-        sys.exit(1)
+        return False
 
     # --- Execution Summary ---
     total_roles = roles_with_derived + roles_without_derived
@@ -157,6 +213,7 @@ def convert_role_04_composite(input_path, output_dir=None):
     if no_flag_role_names:
         print(f"[INFO] Empty Roles    : {', '.join(no_flag_role_names)} -> assigned 'N/A'")
     print(f"[OK] Output CSV       : {out_csv_path} ({len(roles_flat)} data rows)")
+    return True
 
 
 # Compatibility alias
@@ -216,8 +273,13 @@ if __name__ == "__main__":
         print("Example: python scripts/convert_role_04_composite.py excel-working/MM_Role_04_Composite.xlsx")
         sys.exit(1)
 
+    success = True
     for tf in target_files:
         print(f"\n==================================================")
         print(f"[RUNNING] Converting Composite Role: {tf}")
         print(f"==================================================")
-        convert_role_04_composite(tf)
+        if not convert_role_04_composite(tf):
+            success = False
+
+    if not success:
+        sys.exit(1)

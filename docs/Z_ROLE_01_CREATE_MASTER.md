@@ -35,23 +35,26 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 
 1. **Exact Description Spacing**: Reads role descriptions without destructive `CONDENSE`, preserving whitespace in role titles and menu folder names.
 2. **Comment Suppression**: Automatically removes the default SAP comment line (`"The role was created automatically..."`) from `AGR_TEXTS`.
-3. **Template Org Level Architecture (`p_orgdef`) & Open Authorization Auto-Fill (`p_star = 'X'`)**:
+3. **Template Org Level Architecture (`p_orgdef`) & Force `*` on All Open Auths (`p_star = 'X'`)**:
    - Controlled by `p_orgdef` (`DEFAULT 'X'`): when checked, normalizes all Master Role `AGR_1252` Org Levels to `'-1'` (`'-1'` is non-initial and non-`$VARBL`, so SAP compiles Master Roles to **100% GREEN**); when unchecked, sets non-RFC Master Org Levels to `'*'` (with `S_USER_VAL` check and `$RFC_*` exemption).
-   - Preserves all concrete SU24 proposal values (`MODIFIED = 'S'`) via `rebuild_auth_data = 'M'` (Merge), while `p_star = 'X'` passes `fill_fields_with_star = 'X'` to `SUPRN_DARK_MANIPULATE_PROFILE` so only open non-org `AGR_1251` fields fill with `'*'` and Master Roles finish **100% GREEN**.
+   - Preserves all concrete SU24 proposal values (`MODIFIED = 'S'`) and Master manual objects (`MODIFIED = 'U'`) via `SUPRN_AUTH_DATA_IN_EXP_MODE( expert_mode = 'M' )`.
+   - When `p_star = 'X'`, passes `fill_fields_with_star = 'X'` to `SUPRN_DARK_MANIPULATE_PROFILE` and runs a `fill_all_open_auth_fields` safety net if `open_auths` (`rc = 1`) occurs (filling remaining open non-org fields — **including Manual `'U'` and critical fields** skipped by SAP `LSUPRNF31` `check_critical_flds`, plus missing `TOBJ` fields — with `'*'` while keeping the `S_RFCACL` `RFC_SYSID`/`RFC_CLIENT`/`RFC_USER` exemption) so roles finish **100% GREEN**.
    - Post-compilation, all Org Level fields in `AGR_1251` are verified/restored to their dynamic variable pointers (`$VARBL`) with Standard status (`MODIFIED = 'S'`, `NEU = 'O'`) while preserving decoupled concrete `'G'/'M'/'U'` overrides.
-   - **UP-TO-DATE Profile Recovery**: Even when role menus already match (`UP-TO-DATE`), if `p_genprf = 'X'` and `PRGN_CHECK_PROFILE_STATUS` is not `'GREEN'` (and role has authorization data), compiles the Master Role profile (and adjusts child roles if enabled) so roles finish GREEN.
-4. **Automatic Child Derived Role Synchronization (`p_adjder = 'X'`)**:
+   - **UP-TO-DATE Profile & Derived Drift Recovery**: Even when role menus already match (`UP-TO-DATE`), if `p_genprf = 'X'` and `PRGN_CHECK_PROFILE_STATUS` is not `'GREEN'` (and role has authorization data), compiles the Master Role profile (and adjusts child roles if enabled). When Master is already `GREEN` and `p_adjder = 'X'`, `check_derived_auth_drift` checks whether any child Derived role is out-of-sync with Master's active `AGR_1250`/`AGR_1251` (e.g. Master manual object added) and triggers `adjust_derived_roles`.
+4. **Automatic Child Derived Role Synchronization (`p_adjder = 'X'`) & Option A Manual Object Preservation**:
    - Automatically detects all inheriting Derived Single Roles linked in `AGR_DEFINE` (`parent_agr = master_role`).
-   - Propagates updated authorization objects down to child roles using `PRGN_RFC_CREATE_DERIVATION`.
+   - Propagates updated authorization objects (including Master manual `'U'` objects) down to child roles using `PRGN_RFC_CREATE_DERIVATION`.
+   - **Master-First Manual Object Sync (Option A / Choice 1)**: Snapshots active `MODIFIED = 'U'` manual instances on each Derived role before derivation; after `PRGN_RFC_CREATE_DERIVATION`, restores **only** Derived-only manual instances whose `OBJECT` does **not** exist on Master. Whenever an `OBJECT` exists on Master, Master's definition wins 100%.
    - **Strictly preserves and restores** all existing child Organizational Levels (`AGR_1252`) and safeguards `AGR_1251` org variable bindings (`MODIFIED = 'S'`), preventing customized Company Codes, Plants, or Orgs from being overwritten.
-   - When `p_star = 'X'`, verifies SAP standard `AUTHORITY-CHECK OBJECT 'S_USER_VAL'` (`OBJECT = '$ORGVALUE$'`, `AUTH_FIELD = <varbl+1>`, `AUTH_VALUE = '*'`), excludes critical `$RFC_*` variables, defaults remaining unmaintained child org levels and open non-org fields to `'*'`, and compiles child profiles to GREEN.
+   - When `p_star = 'X'`, verifies SAP standard `AUTHORITY-CHECK OBJECT 'S_USER_VAL'` (`OBJECT = '$ORGVALUE$'`, `AUTH_FIELD = <varbl+1>`, `AUTH_VALUE = '*'`), excludes critical `$RFC_*` variables, defaults remaining unmaintained child org levels and all open non-org fields (including manual/critical via `fill_all_open_auth_fields`) to `'*'`, and compiles child profiles to GREEN.
 5. **Non-Blocking TCode Validation**: If a TCode exceeds 20 chars or does not exist in `TSTC`, it is excluded from the menu and reported in a dedicated `Invalid TCodes` column with `@09@ [WARN]` instead of aborting role creation.
-6. **Two-Way Menu Synchronization (`p_upd = 'X'`)**:
+6. **Two-Way Menu Synchronization & Single-Folder Normalization (`p_upd = 'X'`)**:
    - Compares existing role menu TCodes in `AGR_TCODES` against incoming CSV entries.
    - **Adds Missing TCodes** (`lt_tcodes_to_add`): appends new TCode nodes to the folder hierarchy.
    - **Removes Surplus TCodes** (`lt_tcodes_to_del`): prunes obsolete nodes from `AGR_SHIER` / `AGR_SHIERT`.
+   - **Single-Folder Normalization (`normalize_single_folder_menu`)**: Enforces **exactly 1 root folder** (`parent_id = 0`, `menu_level = 1`) named after `Role Description` from CSV (updates existing folder text in `sy-langu`/`'E'`), moves **all** non-folder nodes (including pre-existing loose/root TCodes) under that single folder (`menu_level = 2`), and removes any extra folders — even when TCodes are unchanged. Reported in both Simulation and Live runs.
    - Commits the menu change (`COMMIT WORK AND WAIT`) while the role is still locked, then releases the lock before profile generation. A later profile-generation failure therefore cannot roll back the menu; the row ends in `WARN` with the profile/org warning.
-   - Merges authorizations (`rebuild_auth_data = 'M'`) to sync added/removed transaction proposals while preserving custom field restrictions.
+   - Merges authorizations (`SUPRN_AUTH_DATA_IN_EXP_MODE` mode `'M'`) to sync added/removed transaction proposals while preserving Master manual objects and custom field restrictions.
    - Reports added and deleted transaction lists in dedicated ALV columns (`TCODES_ADD`, `TCODES_DEL`).
 
 ---
@@ -66,7 +69,7 @@ Automates the mass creation and updating of **Master Single Roles** directly fro
 | `p_sync` | `checkbox` | `'X'` | Two-Way Sync Menu: when checked (`'X'`), removes surplus TCodes not in CSV; when unchecked (`' '`), appends missing TCodes only |
 | `p_genprf`| `checkbox` | `'X'` | Automatically generate authorization profiles in dark mode |
 | `p_orgdef`| `checkbox` | `'X'` | **Master Org = -1 (Off = `*`)**: sets Master `AGR_1252` Org Levels to `'-1'` when checked, or `'*'` (excluding `$RFC_*`) when unchecked |
-| `p_star` | `checkbox` | `'X'` | **Fill Open Fields with `*`**: fills open non-org fields (`AGR_1251`) and unmaintained child derived orgs (`AGR_1252`, excluding `$RFC_*`) with `'*'` for GREEN profiles |
+| `p_star` | `checkbox` | `'X'` | **Fill All Open Auths with `*`**: fills all open non-org fields (including Manual `'U'` and critical fields, excluding `S_RFCACL` `RFC_SYSID`/`RFC_CLIENT`/`RFC_USER`) and unmaintained child derived orgs (`AGR_1252`, excluding `$RFC_*`) with `'*'` for GREEN profiles |
 | `p_chktc` | `checkbox` | `'X'` | Verify transaction codes against table `TSTC` |
 | `p_adjder`| `checkbox` | `'X'` | Automatically push updated auth objects to child derived roles (preserves Org Levels) |
 

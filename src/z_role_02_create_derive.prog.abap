@@ -40,7 +40,9 @@ TYPES: BEGIN OF ty_oversized_role,
          role_name TYPE string,
        END OF ty_oversized_role.
 
-TYPES: ty_t_agr_1252 TYPE STANDARD TABLE OF agr_1252 WITH DEFAULT KEY.
+TYPES: ty_t_agr_1252 TYPE STANDARD TABLE OF agr_1252 WITH DEFAULT KEY,
+       ty_t_pt1250   TYPE STANDARD TABLE OF pt1250   WITH DEFAULT KEY,
+       ty_t_pt1251   TYPE STANDARD TABLE OF pt1251   WITH DEFAULT KEY.
 
 TYPES: BEGIN OF ty_alv_result,
          status       TYPE char12,     " Status Icon & Code: @08@ [OK], @09@ [WARN], @0A@ [ERR]
@@ -93,7 +95,7 @@ INITIALIZATION.
   %_p_upd_%_app_%-text    = 'Update Existing Derived Roles'.
   %_p_adjust_%_app_%-text = 'Adjust Auth from Master Role'.
   %_p_genprf_%_app_%-text = 'Auto-Generate Auth Profiles'.
-  %_p_star_%_app_%-text   = 'Fill Open Auths/Orgs with "*"'.
+  %_p_star_%_app_%-text   = 'Fill All Open Auths/Orgs with "*"'.
   %_p_orgdef_%_app_%-text = 'Default Org Levels to "-1"'.
   %_p_conv_%_app_%-text   = 'Allow Standalone -> Derived'.
 
@@ -508,6 +510,10 @@ FORM process_role_derivation.
   DATA: ls_res             TYPE ty_alv_result,
         lt_bapiret         TYPE STANDARD TABLE OF bapiret2,
         lt_orig_child_orgs TYPE ty_t_agr_1252,
+        lt_orig_man_1250   TYPE ty_t_pt1250,
+        lt_orig_man_1251   TYPE ty_t_pt1251,
+        lv_rest_man_cnt    TYPE i,
+        lv_man_err         TYPE string,
         lv_master_chk      TYPE agr_name,
         lv_master_par      TYPE agr_name,
         lv_master_coll     TYPE char01,
@@ -540,7 +546,8 @@ FORM process_role_derivation.
   ENDLOOP.
 
   LOOP AT gt_derive_roles INTO DATA(ls_drv).
-    CLEAR: ls_res, lt_bapiret, lt_orig_child_orgs, lv_master_chk, lv_master_par, lv_master_coll,
+    CLEAR: ls_res, lt_bapiret, lt_orig_child_orgs, lt_orig_man_1250, lt_orig_man_1251,
+           lv_rest_man_cnt, lv_man_err, lv_master_chk, lv_master_par, lv_master_coll,
            lv_drv_coll, lv_child_of_drv, lv_exists, lv_curr_par, lv_new_req,
            lv_drv_ok, lv_adj_ok, lv_prf_ok, lv_rc, lv_gen_subrc, lv_gen_err, lv_desc_warn.
 
@@ -795,6 +802,12 @@ FORM process_role_derivation.
         WHERE agr_name = @ls_drv-derived_role
         ORDER BY counter.
 
+      " Option A / Choice 1: snapshot derived-only manual objects (MODIFIED='U') while locked
+      IF p_adjust = abap_true.
+        PERFORM snapshot_derived_manual_auths USING    ls_drv-derived_role
+                                              CHANGING lt_orig_man_1250 lt_orig_man_1251.
+      ENDIF.
+
       CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
         EXPORTING
           activity_group = ls_drv-derived_role
@@ -902,6 +915,22 @@ FORM process_role_derivation.
         ENDIF.
       ELSE.
         COMMIT WORK AND WAIT.
+        " 3b. Option A / Choice 1: restore derived-only manual objects (OBJECT absent on Master)
+        IF p_adjust = abap_true AND lt_orig_man_1250 IS NOT INITIAL.
+          PERFORM restore_derived_manual_auths USING    ls_drv-derived_role
+                                                        lt_orig_man_1250
+                                                        lt_orig_man_1251
+                                               CHANGING lv_rest_man_cnt lv_man_err.
+          IF lv_man_err IS NOT INITIAL.
+            SELECT SINGLE profile FROM agr_1016 INTO ls_res-profile
+              WHERE agr_name = ls_drv-derived_role.
+            ls_res-status  = gc_status_err.
+            ls_res-action  = 'ERROR'.
+            ls_res-message = |{ lv_man_err }|.
+            APPEND ls_res TO gt_results.
+            CONTINUE.
+          ENDIF.
+        ENDIF.
         " 4. Reconcile & restore ALL multi-value Org Levels + clean AGR_1251 ONLY when p_adjust = 'X'
         DATA: lv_org_err TYPE string.
         CLEAR lv_org_err.
@@ -959,10 +988,13 @@ FORM process_role_derivation.
           ls_res-status  = gc_status_ok.
           ls_res-action  = 'UPDATED'.
           ls_res-message = |Derived role updated & synchronized from master '{ ls_drv-master_role }'. Org levels preserved.|.
+          IF lv_rest_man_cnt > 0.
+            ls_res-message = |{ ls_res-message } Preserved { lv_rest_man_cnt } derived-only manual object(s).|.
+          ENDIF.
           IF p_orgdef = abap_true.
             ls_res-message = |{ ls_res-message } Unmaintained org levels defaulted to '-1'.|.
           ELSEIF p_star = abap_true AND p_genprf = abap_true.
-            ls_res-message = |{ ls_res-message } Open auths/unmaintained orgs filled with '*'.|.
+            ls_res-message = |{ ls_res-message } All open auths/unmaintained orgs filled with '*'.|.
           ELSEIF p_star = abap_true.
             ls_res-message = |{ ls_res-message } Unmaintained orgs filled with '*'.|.
           ENDIF.
@@ -1117,6 +1149,48 @@ FORM process_role_derivation.
       WHERE agr_name = ls_drv-derived_role.
 
     APPEND ls_res TO gt_results.
+  ENDLOOP.
+
+  " Decision 3(C): Warn about Derived roles in SAP under CSV Masters that are no longer in CSV
+  " (Never auto-delete to avoid disrupting active user assignments)
+  DATA: lt_csv_masters TYPE HASHED TABLE OF agr_name WITH UNIQUE KEY table_line,
+        lt_sap_kids    TYPE STANDARD TABLE OF agr_name.
+  CLEAR lt_csv_masters.
+  LOOP AT gt_derive_roles INTO DATA(ls_cm_row).
+    IF NOT line_exists( lt_csv_masters[ table_line = ls_cm_row-master_role ] ).
+      INSERT ls_cm_row-master_role INTO TABLE lt_csv_masters.
+    ENDIF.
+  ENDLOOP.
+  LOOP AT lt_csv_masters INTO DATA(lv_chk_m).
+    AUTHORITY-CHECK OBJECT 'S_USER_AGR'
+      ID 'ACT_GROUP' FIELD lv_chk_m
+      ID 'ACTVT'     FIELD '03'.
+    IF sy-subrc <> 0.
+      CONTINUE.
+    ENDIF.
+    CLEAR lt_sap_kids.
+    SELECT agr_name FROM agr_define INTO TABLE @lt_sap_kids
+      WHERE parent_agr = @lv_chk_m
+      ORDER BY agr_name.
+    LOOP AT lt_sap_kids INTO DATA(lv_sap_k).
+      READ TABLE gt_derive_roles WITH KEY master_role = lv_chk_m derived_role = lv_sap_k
+        TRANSPORTING NO FIELDS.
+      IF sy-subrc <> 0.
+        CLEAR ls_res.
+        ls_res-status       = gc_status_warn.
+        ls_res-action       = 'ORPHAN'.
+        ls_res-derived_role = lv_sap_k.
+        ls_res-master_role  = lv_chk_m.
+        SELECT SINGLE text FROM agr_texts INTO @ls_res-derived_desc
+          WHERE agr_name = @lv_sap_k AND spras = @sy-langu AND line = '00000'.
+        SELECT SINGLE text FROM agr_texts INTO @ls_res-master_desc
+          WHERE agr_name = @lv_chk_m AND spras = @sy-langu AND line = '00000'.
+        SELECT SINGLE profile FROM agr_1016 INTO @ls_res-profile
+          WHERE agr_name = @lv_sap_k.
+        ls_res-message = |Derived role exists in SAP under '{ lv_chk_m }' but is NOT in CSV (deleted from Excel?). Review and delete manually in PFCG if obsolete.|.
+        APPEND ls_res TO gt_results.
+      ENDIF.
+    ENDLOOP.
   ENDLOOP.
 ENDFORM.
 
@@ -1293,6 +1367,69 @@ FORM gen_derived_role_profile USING    iv_role      TYPE agr_name
       activity_group = iv_role
     EXCEPTIONS
       OTHERS         = 0.
+
+  " Safety net: force '*' on ALL remaining open non-org fields (incl. Manual 'U' & critical fields)
+  IF p_star = abap_true AND ev_gen_subrc = 1.
+    DATA: lv_sn_chg TYPE abap_bool,
+          lv_sn_err TYPE string.
+    CLEAR: lv_sn_chg, lv_sn_err.
+    PERFORM fill_all_open_auth_fields USING    iv_role
+                                      CHANGING lv_sn_chg lv_sn_err.
+    IF lv_sn_chg = abap_true AND lv_sn_err IS INITIAL.
+      CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+        EXPORTING
+          activity_group          = iv_role
+          chk_setting             = space
+          no_dialog               = 'X'
+        EXCEPTIONS
+          foreign_lock            = 1
+          system_error            = 2
+          transport_check_problem = 3
+          OTHERS                  = 4.
+      IF sy-subrc = 0.
+        CLEAR: lt_bapiret, ev_gen_err.
+        CALL FUNCTION 'SUPRN_DARK_MANIPULATE_PROFILE'
+          EXPORTING
+            activity_group        = iv_role
+            fill_orgs_with_star   = space
+            fill_fields_with_star = 'X'
+            no_dialog             = 'X'
+            rebuild_auth_data     = space
+            generate_profile      = 'X'
+          IMPORTING
+            return                = lt_bapiret
+          EXCEPTIONS
+            open_auths                    = 1
+            no_auth_for_gen               = 2
+            no_auths                      = 3
+            too_many_auths                = 4
+            error_when_generating_profile = 5
+            no_auth_for_auth_maint        = 6
+            no_auth_for_role_change       = 7
+            no_auth_for_prof_creation     = 8
+            error_message                 = 9
+            OTHERS                        = 10.
+        ev_gen_subrc = sy-subrc.
+        PERFORM format_bapi_message USING lt_bapiret CHANGING ev_gen_err.
+        IF ev_gen_subrc = 0 AND ev_gen_err IS INITIAL.
+          COMMIT WORK AND WAIT.
+        ELSE.
+          ROLLBACK WORK.
+          CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+          IF ev_gen_err IS INITIAL.
+            ev_gen_err = |Profile generation retry failed (sy-subrc = { ev_gen_subrc })|.
+          ENDIF.
+        ENDIF.
+        CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+          EXPORTING
+            activity_group = iv_role
+          EXCEPTIONS
+            OTHERS         = 0.
+      ENDIF.
+    ELSEIF lv_sn_err IS NOT INITIAL.
+      ev_gen_err = |{ ev_gen_err }; { lv_sn_err }|.
+    ENDIF.
+  ENDIF.
 ENDFORM.
 
 *&---------------------------------------------------------------------*
@@ -2203,4 +2340,510 @@ FORM revert_derived_parent USING    iv_derived    TYPE agr_name
       ENDIF.
     ENDIF.
   ENDIF.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form snapshot_derived_manual_auths
+*&---------------------------------------------------------------------*
+FORM snapshot_derived_manual_auths USING    iv_role     TYPE agr_name
+                                   CHANGING et_man_1250 TYPE ty_t_pt1250
+                                            et_man_1251 TYPE ty_t_pt1251.
+  DATA: lt_1250 TYPE ty_t_pt1250,
+        lt_1251 TYPE ty_t_pt1251.
+
+  CLEAR: et_man_1250, et_man_1251.
+
+  CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
+    EXPORTING
+      activity_group = iv_role
+      no_texts       = 'X'
+    TABLES
+      auth_data      = lt_1250
+    EXCEPTIONS
+      OTHERS         = 1.
+  IF sy-subrc <> 0 OR lt_1250 IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  LOOP AT lt_1250 INTO DATA(ls_50)
+    WHERE deleted = space AND copied <> 'I' AND modified = 'U'.
+    APPEND ls_50 TO et_man_1250.
+  ENDLOOP.
+  IF et_man_1250 IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_1251_READ_FIELD_VALUES'
+    EXPORTING
+      activity_group = iv_role
+    TABLES
+      field_values   = lt_1251
+    EXCEPTIONS
+      OTHERS         = 1.
+  IF sy-subrc <> 0.
+    CLEAR et_man_1250.
+    RETURN.
+  ENDIF.
+
+  LOOP AT et_man_1250 INTO DATA(ls_m50).
+    LOOP AT lt_1251 INTO DATA(ls_51)
+      WHERE object = ls_m50-object AND auth = ls_m50-auth
+        AND deleted = space AND copied <> 'I'.
+      APPEND ls_51 TO et_man_1251.
+    ENDLOOP.
+  ENDLOOP.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form restore_derived_manual_auths
+*&---------------------------------------------------------------------*
+* Option A / Choice 1: Master role is always the single source of truth.
+* Restores Derived-only manual objects (MODIFIED='U') ONLY when OBJECT
+* does NOT exist (active) in the post-derivation Master auth set.
+*&---------------------------------------------------------------------*
+FORM restore_derived_manual_auths USING    iv_role         TYPE agr_name
+                                           it_man_1250     TYPE ty_t_pt1250
+                                           it_man_1251     TYPE ty_t_pt1251
+                                  CHANGING ev_restored_cnt TYPE i
+                                           ev_err          TYPE string.
+  DATA: lt_cur_1250    TYPE ty_t_pt1250,
+        lt_cur_1251    TYPE ty_t_pt1251,
+        lt_master_objs TYPE HASHED TABLE OF xuobject WITH UNIQUE KEY table_line,
+        lt_used_auths  TYPE HASHED TABLE OF string WITH UNIQUE KEY table_line,
+        lv_torso       TYPE c LENGTH 10,
+        lv_eff_torso   TYPE c LENGTH 10,
+        lv_new_auth    TYPE xuauth,
+        lv_chars       TYPE c LENGTH 36 VALUE '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ',
+        lv_i1          TYPE i,
+        lv_i2          TYPE i,
+        lv_sfx         TYPE c LENGTH 2,
+        lv_key         TYPE string.
+
+  CLEAR: ev_restored_cnt, ev_err.
+  IF it_man_1250 IS INITIAL.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group          = iv_role
+      chk_setting             = space
+      no_dialog               = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    ev_err = |Enqueue failed during manual auth restore (rc={ sy-subrc })|.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
+    EXPORTING
+      activity_group = iv_role
+      no_texts       = 'X'
+    TABLES
+      auth_data      = lt_cur_1250
+    EXCEPTIONS
+      no_data_available = 1
+      OTHERS            = 2.
+  IF sy-subrc = 2.
+    ev_err = 'PRGN_1250_READ_AUTH_DATA failed during manual auth restore'.
+  ENDIF.
+  IF ev_err IS INITIAL.
+    CALL FUNCTION 'PRGN_1251_READ_FIELD_VALUES'
+      EXPORTING
+        activity_group = iv_role
+      TABLES
+        field_values   = lt_cur_1251
+      EXCEPTIONS
+        no_data_available = 1
+        OTHERS            = 2.
+    IF sy-subrc = 2.
+      ev_err = 'PRGN_1251_READ_FIELD_VALUES failed during manual auth restore'.
+    ENDIF.
+  ENDIF.
+
+  IF ev_err IS INITIAL.
+    LOOP AT lt_cur_1250 INTO DATA(ls_c50).
+      lv_key = |{ ls_c50-object }:{ ls_c50-auth }|.
+      IF NOT line_exists( lt_used_auths[ table_line = lv_key ] ).
+        INSERT lv_key INTO TABLE lt_used_auths.
+      ENDIF.
+      IF ls_c50-deleted = space AND ls_c50-copied <> 'I'.
+        IF NOT line_exists( lt_master_objs[ table_line = ls_c50-object ] ).
+          INSERT ls_c50-object INTO TABLE lt_master_objs.
+        ENDIF.
+        IF lv_torso IS INITIAL AND strlen( ls_c50-auth ) >= 10.
+          lv_torso = ls_c50-auth(10).
+        ENDIF.
+      ENDIF.
+    ENDLOOP.
+
+    IF lv_torso IS INITIAL.
+      SELECT SINGLE profile FROM agr_1016 INTO @DATA(lv_prf_t)
+        WHERE agr_name = @iv_role.
+      IF sy-subrc = 0 AND strlen( lv_prf_t ) >= 10.
+        lv_torso = lv_prf_t(10).
+      ENDIF.
+    ENDIF.
+
+    LOOP AT it_man_1250 INTO DATA(ls_m50).
+      IF line_exists( lt_master_objs[ table_line = ls_m50-object ] ).
+        CONTINUE.
+      ENDIF.
+
+      lv_eff_torso = COND #( WHEN lv_torso IS NOT INITIAL THEN lv_torso ELSE ls_m50-auth(10) ).
+      CLEAR lv_new_auth.
+      DO 36 TIMES.
+        lv_i1 = sy-index - 1.
+        DO 36 TIMES.
+          lv_i2 = sy-index - 1.
+          lv_sfx = lv_chars+lv_i1(1) && lv_chars+lv_i2(1).
+          DATA(lv_cand) = CONV xuauth( lv_eff_torso && lv_sfx ).
+          lv_key = |{ ls_m50-object }:{ lv_cand }|.
+          IF NOT line_exists( lt_used_auths[ table_line = lv_key ] ).
+            lv_new_auth = lv_cand.
+            INSERT lv_key INTO TABLE lt_used_auths.
+            EXIT.
+          ENDIF.
+        ENDDO.
+        IF lv_new_auth IS NOT INITIAL.
+          EXIT.
+        ENDIF.
+      ENDDO.
+
+      IF lv_new_auth IS INITIAL.
+        ev_err = |No free AUTH ID slot for manual object '{ ls_m50-object }'|.
+        EXIT.
+      ENDIF.
+
+      DATA(ls_add_50) = ls_m50.
+      ls_add_50-auth     = lv_new_auth.
+      ls_add_50-modified = 'U'.
+      ls_add_50-deleted  = space.
+      ls_add_50-copied   = space.
+      ls_add_50-neu      = 'O'.
+      APPEND ls_add_50 TO lt_cur_1250.
+
+      LOOP AT it_man_1251 INTO DATA(ls_m51)
+        WHERE object = ls_m50-object AND auth = ls_m50-auth.
+        DATA(ls_add_51) = ls_m51.
+        ls_add_51-auth    = lv_new_auth.
+        ls_add_51-deleted = space.
+        ls_add_51-copied  = space.
+        ls_add_51-neu     = 'O'.
+        APPEND ls_add_51 TO lt_cur_1251.
+      ENDLOOP.
+
+      ev_restored_cnt = ev_restored_cnt + 1.
+    ENDLOOP.
+  ENDIF.
+
+  IF ev_err IS INITIAL AND ev_restored_cnt > 0.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
+      EXPORTING
+        activity_group = iv_role
+      TABLES
+        auth_data      = lt_cur_1250
+      EXCEPTIONS
+        OTHERS         = 1.
+    IF sy-subrc <> 0.
+      ev_err = 'PRGN_1250_SAVE_AUTH_DATA failed during manual auth restore'.
+    ENDIF.
+    IF ev_err IS INITIAL.
+      CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
+        EXPORTING
+          activity_group = iv_role
+        TABLES
+          field_values   = lt_cur_1251
+        EXCEPTIONS
+          OTHERS         = 1.
+      IF sy-subrc <> 0.
+        ev_err = 'PRGN_1251_SAVE_FIELD_VALUES failed during manual auth restore'.
+      ENDIF.
+    ENDIF.
+    IF ev_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING
+          activity_group = iv_role
+          no_commit      = 'X'
+        EXCEPTIONS
+          OTHERS         = 0.
+      CALL FUNCTION 'PRGN_UPDATE_DATABASE'
+        EXCEPTIONS
+          OTHERS = 1.
+      IF sy-subrc <> 0.
+        ev_err = 'PRGN_UPDATE_DATABASE failed during manual auth restore'.
+      ENDIF.
+    ENDIF.
+    IF ev_err IS INITIAL.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    ENDIF.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING
+      activity_group = iv_role
+    EXCEPTIONS
+      OTHERS         = 0.
+ENDFORM.
+
+*&---------------------------------------------------------------------*
+*& Form fill_all_open_auth_fields
+*&---------------------------------------------------------------------*
+FORM fill_all_open_auth_fields USING    iv_role    TYPE agr_name
+                               CHANGING ev_changed TYPE abap_bool
+                                        ev_err     TYPE string.
+  TYPES: BEGIN OF ty_fn_oa,
+           object TYPE xuobject,
+           auth   TYPE xuauth,
+         END OF ty_fn_oa,
+         BEGIN OF ty_fn_oaf,
+           object TYPE xuobject,
+           auth   TYPE xuauth,
+           field  TYPE xufield,
+         END OF ty_fn_oaf.
+
+  DATA: lt_50    TYPE ty_t_pt1250,
+        lt_51    TYPE ty_t_pt1251,
+        lt_c51   TYPE ty_t_pt1251,
+        lt_act   TYPE HASHED TABLE OF ty_fn_oa  WITH UNIQUE KEY object auth,
+        lt_mod   TYPE HASHED TABLE OF ty_fn_oa  WITH UNIQUE KEY object auth,
+        lt_mnt   TYPE HASHED TABLE OF ty_fn_oaf WITH UNIQUE KEY object auth field,
+        lt_fil   TYPE HASHED TABLE OF ty_fn_oaf WITH UNIQUE KEY object auth field,
+        lt_tf    TYPE STANDARD TABLE OF xufield,
+        lv_mod50 TYPE abap_bool.
+
+  CLEAR: ev_changed, ev_err.
+
+  IF gt_usorg_map IS INITIAL.
+    SELECT * FROM usorg INTO TABLE @gt_usorg_map.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_ENQUEUE'
+    EXPORTING
+      activity_group          = iv_role
+      chk_setting             = space
+      no_dialog               = 'X'
+    EXCEPTIONS
+      foreign_lock            = 1
+      system_error            = 2
+      transport_check_problem = 3
+      OTHERS                  = 4.
+  IF sy-subrc <> 0.
+    ev_err = |Enqueue failed during open-field fill (rc={ sy-subrc })|.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+  CALL FUNCTION 'PRGN_1250_READ_AUTH_DATA'
+    EXPORTING
+      activity_group = iv_role
+      no_texts       = 'X'
+    TABLES
+      auth_data      = lt_50
+    EXCEPTIONS
+      no_data_available = 1
+      OTHERS            = 2.
+  IF sy-subrc <> 0 OR lt_50 IS INITIAL.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING activity_group = iv_role EXCEPTIONS OTHERS = 0.
+    RETURN.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_1251_READ_FIELD_VALUES'
+    EXPORTING
+      activity_group = iv_role
+    TABLES
+      field_values   = lt_51
+    EXCEPTIONS
+      no_data_available = 1
+      OTHERS            = 2.
+  IF sy-subrc = 2.
+    CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+      EXPORTING activity_group = iv_role EXCEPTIONS OTHERS = 0.
+    RETURN.
+  ENDIF.
+
+  LOOP AT lt_50 INTO DATA(ls_50a) WHERE deleted = space AND copied <> 'I'.
+    INSERT VALUE ty_fn_oa( object = ls_50a-object auth = ls_50a-auth ) INTO TABLE lt_act.
+  ENDLOOP.
+
+  LOOP AT lt_51 INTO DATA(ls_51m) WHERE deleted = space AND copied <> 'I'.
+    IF NOT line_exists( lt_act[ object = ls_51m-object auth = ls_51m-auth ] ).
+      CONTINUE.
+    ENDIF.
+    IF ( ls_51m-low IS NOT INITIAL AND ls_51m-low <> '$' AND ls_51m-low <> '-1' )
+       OR ls_51m-high IS NOT INITIAL.
+      INSERT VALUE ty_fn_oaf( object = ls_51m-object auth = ls_51m-auth field = ls_51m-field )
+        INTO TABLE lt_mnt.
+    ENDIF.
+  ENDLOOP.
+
+  LOOP AT lt_51 INTO DATA(ls_51f).
+    IF ls_51f-deleted = space AND ls_51f-copied <> 'I'
+       AND ( ls_51f-low IS INITIAL OR ls_51f-low = '$' OR ls_51f-low = '-1' )
+       AND ls_51f-high IS INITIAL
+       AND line_exists( lt_act[ object = ls_51f-object auth = ls_51f-auth ] )
+       AND NOT line_exists( gt_usorg_map[ field = ls_51f-field ] )
+       AND NOT ( ls_51f-object = 'S_RFCACL'
+                 AND ( ls_51f-field = 'RFC_SYSID' OR ls_51f-field = 'RFC_CLIENT' OR ls_51f-field = 'RFC_USER' ) ).
+      IF line_exists( lt_mnt[ object = ls_51f-object auth = ls_51f-auth field = ls_51f-field ] )
+         OR line_exists( lt_fil[ object = ls_51f-object auth = ls_51f-auth field = ls_51f-field ] ).
+        ev_changed = abap_true.
+        CONTINUE.
+      ENDIF.
+      IF ls_51f-object = 'S_TCODE' AND ls_51f-field = 'TCD'.
+        AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+        IF sy-subrc <> 0.
+          ev_err = 'Missing S_USER_TCD "*" for open S_TCODE'.
+          EXIT.
+        ENDIF.
+      ENDIF.
+      AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+        ID 'OBJECT'     FIELD ls_51f-object
+        ID 'AUTH_FIELD' FIELD ls_51f-field
+        ID 'AUTH_VALUE' FIELD '*'.
+      IF sy-subrc <> 0.
+        ev_err = |Missing S_USER_VAL "*" for { ls_51f-object }/{ ls_51f-field }|.
+        EXIT.
+      ENDIF.
+      ls_51f-low  = '*'.
+      ls_51f-high = space.
+      ls_51f-neu  = 'O'.
+      IF ls_51f-modified = 'S' OR ls_51f-modified IS INITIAL.
+        ls_51f-modified = 'G'.
+        INSERT VALUE ty_fn_oa( object = ls_51f-object auth = ls_51f-auth ) INTO TABLE lt_mod.
+      ENDIF.
+      INSERT VALUE ty_fn_oaf( object = ls_51f-object auth = ls_51f-auth field = ls_51f-field )
+        INTO TABLE lt_fil.
+      ev_changed = abap_true.
+    ENDIF.
+    APPEND ls_51f TO lt_c51.
+  ENDLOOP.
+
+  IF ev_err IS INITIAL AND lt_act IS NOT INITIAL.
+    SELECT objct, fiel1, fiel2, fiel3, fiel4, fiel5, fiel6, fiel7, fiel8, fiel9, fiel0
+      FROM tobj FOR ALL ENTRIES IN @lt_50 WHERE objct = @lt_50-object INTO TABLE @DATA(lt_tb).
+    LOOP AT lt_50 INTO DATA(ls_50t) WHERE deleted = space AND copied <> 'I'.
+      READ TABLE lt_tb INTO DATA(ls_tb) WITH KEY objct = ls_50t-object.
+      IF sy-subrc <> 0. CONTINUE. ENDIF.
+      CLEAR lt_tf.
+      IF ls_tb-fiel1 IS NOT INITIAL. APPEND ls_tb-fiel1 TO lt_tf. ENDIF.
+      IF ls_tb-fiel2 IS NOT INITIAL. APPEND ls_tb-fiel2 TO lt_tf. ENDIF.
+      IF ls_tb-fiel3 IS NOT INITIAL. APPEND ls_tb-fiel3 TO lt_tf. ENDIF.
+      IF ls_tb-fiel4 IS NOT INITIAL. APPEND ls_tb-fiel4 TO lt_tf. ENDIF.
+      IF ls_tb-fiel5 IS NOT INITIAL. APPEND ls_tb-fiel5 TO lt_tf. ENDIF.
+      IF ls_tb-fiel6 IS NOT INITIAL. APPEND ls_tb-fiel6 TO lt_tf. ENDIF.
+      IF ls_tb-fiel7 IS NOT INITIAL. APPEND ls_tb-fiel7 TO lt_tf. ENDIF.
+      IF ls_tb-fiel8 IS NOT INITIAL. APPEND ls_tb-fiel8 TO lt_tf. ENDIF.
+      IF ls_tb-fiel9 IS NOT INITIAL. APPEND ls_tb-fiel9 TO lt_tf. ENDIF.
+      IF ls_tb-fiel0 IS NOT INITIAL. APPEND ls_tb-fiel0 TO lt_tf. ENDIF.
+      LOOP AT lt_tf INTO DATA(lv_tf).
+        IF line_exists( lt_mnt[ object = ls_50t-object auth = ls_50t-auth field = lv_tf ] )
+           OR line_exists( lt_fil[ object = ls_50t-object auth = ls_50t-auth field = lv_tf ] ).
+          CONTINUE.
+        ENDIF.
+        READ TABLE gt_usorg_map INTO DATA(ls_uo_f) WITH TABLE KEY field = lv_tf.
+        IF sy-subrc = 0.
+          APPEND VALUE pt1251(
+            object   = ls_50t-object
+            auth     = ls_50t-auth
+            variant  = ' '
+            field    = lv_tf
+            low      = ls_uo_f-varbl
+            high     = space
+            modified = 'S'
+            neu      = 'O' ) TO lt_c51.
+          INSERT VALUE ty_fn_oaf( object = ls_50t-object auth = ls_50t-auth field = lv_tf ) INTO TABLE lt_fil.
+          ev_changed = abap_true.
+          CONTINUE.
+        ENDIF.
+        IF ls_50t-object = 'S_RFCACL'
+           AND ( lv_tf = 'RFC_SYSID' OR lv_tf = 'RFC_CLIENT' OR lv_tf = 'RFC_USER' ).
+          CONTINUE.
+        ENDIF.
+        IF ls_50t-object = 'S_TCODE' AND lv_tf = 'TCD'.
+          AUTHORITY-CHECK OBJECT 'S_USER_TCD' ID 'TCD' FIELD '*'.
+          IF sy-subrc <> 0.
+            ev_err = 'Missing S_USER_TCD "*" for open S_TCODE'.
+            EXIT.
+          ENDIF.
+        ENDIF.
+        AUTHORITY-CHECK OBJECT 'S_USER_VAL'
+          ID 'OBJECT'     FIELD ls_50t-object
+          ID 'AUTH_FIELD' FIELD lv_tf
+          ID 'AUTH_VALUE' FIELD '*'.
+        IF sy-subrc <> 0.
+          ev_err = |Missing S_USER_VAL "*" for { ls_50t-object }/{ lv_tf }|.
+          EXIT.
+        ENDIF.
+        APPEND VALUE pt1251(
+          object   = ls_50t-object
+          auth     = ls_50t-auth
+          variant  = ' '
+          field    = lv_tf
+          low      = '*'
+          high     = space
+          modified = COND char01( WHEN ls_50t-modified = 'U' THEN 'U' WHEN ls_50t-modified = 'M' THEN 'M' ELSE 'G' )
+          neu      = 'O' ) TO lt_c51.
+        IF ls_50t-modified = 'S' OR ls_50t-modified IS INITIAL.
+          INSERT VALUE ty_fn_oa( object = ls_50t-object auth = ls_50t-auth ) INTO TABLE lt_mod.
+        ENDIF.
+        INSERT VALUE ty_fn_oaf( object = ls_50t-object auth = ls_50t-auth field = lv_tf ) INTO TABLE lt_fil.
+        ev_changed = abap_true.
+      ENDLOOP.
+      IF ev_err IS NOT INITIAL. EXIT. ENDIF.
+    ENDLOOP.
+  ENDIF.
+
+  IF ev_err IS INITIAL AND ev_changed = abap_true.
+    lt_51 = lt_c51.
+    LOOP AT lt_50 ASSIGNING FIELD-SYMBOL(<ls_50u>)
+      WHERE deleted = space AND copied <> 'I' AND ( modified = 'S' OR modified IS INITIAL ).
+      IF line_exists( lt_mod[ object = <ls_50u>-object auth = <ls_50u>-auth ] ).
+        <ls_50u>-modified = 'G'.
+        <ls_50u>-neu      = 'O'.
+        lv_mod50          = abap_true.
+      ENDIF.
+    ENDLOOP.
+    CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    CALL FUNCTION 'PRGN_1251_SAVE_FIELD_VALUES'
+      EXPORTING activity_group = iv_role TABLES field_values = lt_51 EXCEPTIONS OTHERS = 1.
+    IF sy-subrc <> 0.
+      ev_err = 'PRGN_1251_SAVE_FIELD_VALUES failed during open-field fill'.
+    ENDIF.
+    IF ev_err IS INITIAL AND lv_mod50 = abap_true.
+      CALL FUNCTION 'PRGN_1250_SAVE_AUTH_DATA'
+        EXPORTING activity_group = iv_role TABLES auth_data = lt_50 EXCEPTIONS OTHERS = 1.
+      IF sy-subrc <> 0.
+        ev_err = 'PRGN_1250_SAVE_AUTH_DATA failed during open-field fill'.
+      ENDIF.
+    ENDIF.
+    IF ev_err IS INITIAL.
+      CALL FUNCTION 'PRGN_SET_ACTGROUP_TIMESTAMP'
+        EXPORTING activity_group = iv_role no_commit = 'X' EXCEPTIONS OTHERS = 0.
+      CALL FUNCTION 'PRGN_UPDATE_DATABASE' EXCEPTIONS OTHERS = 1.
+      IF sy-subrc <> 0.
+        ev_err = 'PRGN_UPDATE_DATABASE failed during open-field fill'.
+      ENDIF.
+    ENDIF.
+    IF ev_err IS INITIAL.
+      COMMIT WORK AND WAIT.
+    ELSE.
+      ROLLBACK WORK.
+      CALL FUNCTION 'PRGN_CLEAR_BUFFER'.
+    ENDIF.
+  ENDIF.
+
+  CALL FUNCTION 'PRGN_ACTIVITY_GROUP_DEQUEUE'
+    EXPORTING activity_group = iv_role EXCEPTIONS OTHERS = 0.
 ENDFORM.
